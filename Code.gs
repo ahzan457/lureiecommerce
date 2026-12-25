@@ -636,6 +636,114 @@ function archiveOrder_(order) {
 
 /* ============================ products ================================== */
 
+/* Server-side catalogue purity guard. Mirrors the client's dummy/junk rules
+   so malformed, test, placeholder and legacy off-catalogue rows (apparel from
+   an unrelated catalogue that leaked into a sheet/tab) are neither returned
+   by product reads nor accepted by addProduct. The verified boutique carries
+   jewellery only: earrings, rings, necklaces, bracelets, watches. */
+var SHEETS_JUNK_LEGACY_PATTERN =
+  /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|thobe|abaya|saree)\b/i;
+var SHEETS_JUNK_TITLE_PATTERN =
+  /^[\s"'([{]*(test|testing|tester|test product|demo|demo product|dummy|dummy product|sample|sample product|example|example product|placeholder|untitled|new product|product name|product title|my product|default product|product|item|article|jewellery|jewelry|aaa+|asdf+|asdfgh|qwerty|tmp|temp|temporary)[\s\-–—_:.#,0-9)]*[\s"')\]}]*$/i;
+var SHEETS_JUNK_TITLE_KEYWORD_PATTERN =
+  /\b(test|testing|tester|dummy|placeholder|asdf|untitled|lorem ipsum)\b/i;
+var SHEETS_JUNK_FLAG_PATTERN =
+  /^(isTest|isTester|isDummy|isPlaceholder|isSample|isDemo|isExample)$/;
+var SHEETS_JUNK_EXACT_TITLES = { "iiehiia": true, "ring": true };
+var SHEETS_JUNK_BARE_TITLES = {
+  "ring": true, "rings": true, "earring": true, "earrings": true,
+  "necklace": true, "necklaces": true, "bracelet": true, "bracelets": true,
+  "bangle": true, "bangles": true, "pendant": true, "pendants": true,
+  "chain": true, "chains": true, "hoop": true, "hoops": true,
+  "stud": true, "studs": true, "watch": true, "watches": true,
+  "set": true, "dress": true
+};
+var SHEETS_JUNK_INITIALS_TITLES = { "mf": true, "al": true, "ob": true, "lp": true };
+
+function sheetNormalizeTitle_(value) {
+  return String(value === null || value === undefined ? "" : value)
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+function sheetRowHasImage_(row) {
+  var direct = pick_(row, ["Image", "image", "img", "image_url", "Image URL"], "");
+  if (String(direct === null || direct === undefined ? "" : direct).trim() !== "") {
+    return true;
+  }
+  var gallery = pick_(row, ["Images", "images", "Gallery", "gallery"], "");
+  if (Array.isArray(gallery)) {
+    for (var i = 0; i < gallery.length; i++) {
+      if (String(gallery[i] === null || gallery[i] === undefined ? "" : gallery[i]).trim() !== "") {
+        return true;
+      }
+    }
+    return false;
+  }
+  return String(gallery === null || gallery === undefined ? "" : gallery).trim() !== "";
+}
+
+function sheetProductTitle_(row) {
+  return String(
+    pick_(row, ["Title", "title", "Product Name", "Name", "name"], "")
+  ).trim();
+}
+
+function sheetsJunkReason_(row) {
+  if (!row || typeof row !== "object") return "malformed product record";
+  for (var key in row) {
+    if (
+      Object.prototype.hasOwnProperty.call(row, key) &&
+      SHEETS_JUNK_FLAG_PATTERN.test(key) &&
+      row[key] === true
+    ) {
+      return "flagged as test data (" + key + ")";
+    }
+  }
+  var title = sheetProductTitle_(row);
+  if (!title) return "missing product title";
+  var legacyContext = [
+    title,
+    String(pick_(row, ["Type", "type", "kind"], "")),
+    String(pick_(row, ["Category", "category", "filter"], "")),
+  ].join(" ");
+  if (SHEETS_JUNK_LEGACY_PATTERN.test(legacyContext)) {
+    return "legacy non-catalogue item: " + title;
+  }
+  var titleKey = sheetNormalizeTitle_(title);
+  if (titleKey && SHEETS_JUNK_EXACT_TITLES[titleKey]) {
+    return "known junk test entry: " + title;
+  }
+  var description = String(
+    pick_(row, ["Description", "description", "desc"], "")
+  ).trim();
+  if (
+    titleKey &&
+    (SHEETS_JUNK_BARE_TITLES[titleKey] || SHEETS_JUNK_INITIALS_TITLES[titleKey]) &&
+    !sheetRowHasImage_(row) &&
+    !description
+  ) {
+    return "bare category/initials title with no photo or description: " + title;
+  }
+  if (SHEETS_JUNK_TITLE_PATTERN.test(title)) return "generic seed title: " + title;
+  if (SHEETS_JUNK_TITLE_KEYWORD_PATTERN.test(title)) {
+    return "test keyword in title: " + title;
+  }
+  return "";
+}
+
+function isUsableProductRow_(row) {
+  if (!row || typeof row !== "object") return false;
+  if (sheetsJunkReason_(row)) return false;
+  if (!sheetProductTitle_(row)) return false;
+  var rawPrice = pick_(row, ["Price", "price", "Price (AED)"], "");
+  var price = Number(
+    String(rawPrice === null || rawPrice === undefined ? "" : rawPrice).replace(/[^0-9.-]/g, "")
+  );
+  return isFinite(price) && price > 0;
+}
+
 function readProducts_() {
   var sheet = productsSheet_();
   if (!sheet || sheet.getLastRow() < 1) return [];
@@ -651,7 +759,9 @@ function readProducts_() {
         break;
       }
     }
-    if (!blank) result.push(rowObject_(head, data[i]));
+    if (blank) continue;
+    var row = rowObject_(head, data[i]);
+    if (isUsableProductRow_(row)) result.push(row);
   }
   return result;
 }
@@ -734,6 +844,10 @@ function addProduct_(product) {
     var price = Number(record.Price);
     if (!isFinite(price) || price <= 0) {
       throw new Error("addProduct needs a price above 0.");
+    }
+    var junkReason = sheetsJunkReason_(record);
+    if (junkReason) {
+      throw new Error("addProduct rejected (" + junkReason + ").");
     }
 
     /* Extra columns for non-empty extras, so a re-fetch from Sheets restores

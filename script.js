@@ -998,24 +998,137 @@
   var CANONICAL_IMAGE_FOLDER = "assets/products/";
   var REMOTE_IMAGE = /^(https?:|data:|\/\/)/i;
 
-  /* A Base64 data URL is only trusted when it is plausibly COMPLETE: a real
-     image payload is padded (length divisible by 4) and substantial. A
-     value cut mid-stream — the classic artifact of the 50,000-character
-     Google Sheets cell limit — fails this test and is dropped ("") instead
-     of being carried into the catalogue as broken-image poison that makes
-     every affected product render the same shared fallback photo. */
+  /* A Base64 data URL is only trusted when it is plausibly COMPLETE: the
+     encoded bytes still form a closed JPEG/PNG/WebP/GIF/BMP/SVG file, or at
+     minimum use valid Base64 padding for an unknown image type. A value cut
+     mid-stream — the classic artifact of the Google Sheets cell limit — fails
+     this rule and is dropped ("") instead of becoming broken-image poison
+     that makes every affected product render the same shared fallback photo.
+     Unpadded but structurally valid Base64 from browsers or older exports is
+     accepted too (length % 4 is 2 or 3); only a remainder of 1 is invalid. */
+  var imageBytesMatchAscii = function (bytes, offset, text) {
+    if (!bytes || offset < 0 || offset + text.length > bytes.length) return false;
+    for (var i = 0; i < text.length; i++) {
+      if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+    }
+    return true;
+  };
+
+  var decodeBase64Bytes = function (payload) {
+    try {
+      if (typeof atob !== "function") return null;
+      var binary = atob(payload);
+      var bytes = new Uint8Array(binary.length);
+      for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return bytes;
+    } catch (error) {
+      return null;
+    }
+  };
+
+  var looksLikeCompleteImageBytes = function (bytes, payload) {
+    if (!bytes || bytes.length < 12) return false;
+
+    /* JPEG: SOI marker at the start, EOI marker at the tail. */
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+      var jpegTailStart = Math.max(2, bytes.length - 64);
+      for (var j = bytes.length - 2; j >= jpegTailStart; j--) {
+        if (bytes[j] === 0xff && bytes[j + 1] === 0xd9) return true;
+      }
+      return false;
+    }
+
+    /* PNG: signature + an IEND chunk near the end. */
+    if (bytes[0] === 0x89 && imageBytesMatchAscii(bytes, 1, "PNG")) {
+      if (bytes.length < 33) return false;
+      var pngTailStart = Math.max(8, bytes.length - 32);
+      for (var p = pngTailStart; p <= bytes.length - 4; p++) {
+        if (imageBytesMatchAscii(bytes, p, "IEND")) return true;
+      }
+      return false;
+    }
+
+    /* WebP: RIFF container whose declared length matches the decoded data.
+       A truncated WebP (or a cut Base64 cell) declares far more bytes than
+       were actually decoded, so it is rejected here. */
+    if (
+      imageBytesMatchAscii(bytes, 0, "RIFF") &&
+      imageBytesMatchAscii(bytes, 8, "WEBP")
+    ) {
+      var declared =
+        (bytes[4] | (bytes[5] << 8) | (bytes[6] << 16) | (bytes[7] << 24)) >>> 0;
+      if (declared < 4) return false;
+      var expected = declared + 8;
+      return bytes.length >= expected && bytes.length - expected <= 4;
+    }
+
+    /* GIF: header + trailer byte (0x3B), allowing a little trailing pad. */
+    if (imageBytesMatchAscii(bytes, 0, "GIF8")) {
+      var gifStart = Math.max(0, bytes.length - 8);
+      for (var g = bytes.length - 1; g >= gifStart; g--) {
+        if (bytes[g] === 0x3b) return true;
+      }
+      return false;
+    }
+
+    /* BMP: "BM" + declared file size. */
+    if (bytes[0] === 0x42 && bytes[1] === 0x4d && bytes.length >= 26) {
+      var bmpSize =
+        (bytes[2] | (bytes[3] << 8) | (bytes[4] << 16) | (bytes[5] << 24)) >>> 0;
+      return bmpSize >= 26 && bytes.length >= bmpSize;
+    }
+
+    /* SVG stored as Base64: XML must close its root. */
+    try {
+      var head = String.fromCharCode.apply(
+        null,
+        bytes.subarray(0, Math.min(bytes.length, 512))
+      );
+      if (/<svg[\s>]/i.test(head)) {
+        var tail = String.fromCharCode.apply(
+          null,
+          bytes.subarray(Math.max(0, bytes.length - 512))
+        );
+        return /<\/svg\s*>/i.test(tail);
+      }
+    } catch (error) {}
+
+    /* Unknown image encoding: only a fully padded, plausible payload passes. */
+    return bytes.length >= 16 && payload.length % 4 === 0;
+  };
+
   var isValidImageDataUrl = function (value) {
-    var match = /^data:image\/[a-z0-9.+-]+;base64,([A-Za-z0-9+/=]+)$/i.exec(value);
+    if (typeof value !== "string") return false;
+    var trimmed = value.trim();
+    var match = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(
+      trimmed
+    );
     if (!match) return false;
     var payload = match[1];
-    return payload.length >= 64 && payload.length % 4 === 0;
+    if (payload.length < 64) return false;
+    if (payload.length % 4 === 1) return false;
+    if (payload.indexOf("=") !== -1 && payload.length % 4 !== 0) return false;
+
+    /* Absent padding is legal; normalise it only for decoding. */
+    var padded = payload;
+    if (padded.length % 4 === 2) padded += "==";
+    else if (padded.length % 4 === 3) padded += "=";
+
+    var bytes = decodeBase64Bytes(padded);
+    if (!bytes) {
+      /* No atob (very old engine/sandbox): fall back to the padding/structure
+         invariant rather than rejecting a potentially healthy upload. */
+      return typeof atob !== "function" && payload.length >= 64;
+    }
+    return looksLikeCompleteImageBytes(bytes, payload);
   };
 
   var sanitizeImage = function (value) {
     if (typeof value !== "string") return "";
     var trimmed = value.trim();
     if (!trimmed) return "";
-    if (/^data:image\//i.test(trimmed)) {
+    if (/^data:/i.test(trimmed)) {
+      if (!/^data:image\//i.test(trimmed)) return "";
       /* Base64 uploads from the editor: keep complete payloads, drop
          truncated poison. (Non-base64 data URLs keep prior behaviour.) */
       if (trimmed.indexOf(";base64,") !== -1) {
@@ -1087,6 +1200,95 @@
     return !!product.title && product.price !== null && product.price > 0;
   };
 
+  var productIdKey = function (value) {
+    return value === null || value === undefined ? "" : String(value);
+  };
+
+  /* Purged-title registry covers both dummy/test rows and permanent deletes.
+     Dummy entries block a title everywhere; permanent-delete entries block the
+     id everywhere and the title on external sources (Sheets/defaults) so an
+     offline Sheets delete failure can never resurrect the piece, while an
+     owner remains free to publish a brand-new piece with that name later. */
+  var makePurgeState = function () {
+    var state = {
+      ids: {},
+      titles: {},
+      dummyTitles: {},
+      removedIds: {},
+      binIds: {},
+      binTitles: {},
+    };
+    readPurgeRegistry().forEach(function (entry) {
+      var id = productIdKey(entry.id);
+      var titleKey = normalizeTitle(entry.title);
+      if (id) state.ids[id] = true;
+      if (titleKey) {
+        state.titles[titleKey] = true;
+        if (entry.reason !== "permanent-delete") state.dummyTitles[titleKey] = true;
+      }
+    });
+    return state;
+  };
+
+  var makeBlockState = function (removedList) {
+    var state = makePurgeState();
+    state.removedIds = {};
+    state.binIds = {};
+    state.binTitles = {};
+    (Array.isArray(removedList) ? removedList : []).forEach(function (id) {
+      var key = productIdKey(id);
+      if (key) state.removedIds[key] = true;
+    });
+    readRecycleBin().forEach(function (entry) {
+      var id = productIdKey(entry.id);
+      if (id) state.binIds[id] = true;
+      var titleKey = normalizeTitle(
+        entry.product && (entry.product.title || entry.product.name)
+      );
+      if (titleKey) state.binTitles[titleKey] = true;
+    });
+    return state;
+  };
+
+  var blockReasonForProduct = function (product, state, options) {
+    if (!isPlainProduct(product)) return "malformed product record";
+    var opts = options || {};
+    var id = productIdKey(product.id);
+    var titleKey = normalizeTitle(product.title || product.name);
+
+    var dummyReason = dummyReasonFor(product);
+    if (dummyReason) return dummyReason;
+
+    if (id && state.removedIds && state.removedIds[id]) {
+      return "tombstoned id " + id;
+    }
+    if (id && state.ids[id]) return "permanently purged id " + id;
+    if (titleKey && opts.matchPurgeTitle !== false) {
+      if (state.dummyTitles[titleKey]) return "purged dummy title";
+      if (state.titles[titleKey]) return "permanently purged title";
+    }
+    if (id && state.binIds[id]) return "in recycle bin (id " + id + ")";
+    if (opts.matchBinTitle && titleKey && state.binTitles[titleKey]) {
+      return "in recycle bin (title)";
+    }
+    return "";
+  };
+
+  var filterStoredProducts = function (rawProducts, removedList) {
+    if (!Array.isArray(rawProducts)) return [];
+    var blockState = makeBlockState(removedList);
+    return rawProducts
+      .filter(isPlainProduct)
+      .map(sanitize)
+      .filter(isUsable)
+      .filter(function (product) {
+        return !blockReasonForProduct(product, blockState, {
+          matchPurgeTitle: false,
+          matchBinTitle: false,
+        });
+      });
+  };
+
   /* ------------------------------------------------------------------ *
    * Chunked catalogue persistence
    * ------------------------------------------------------------------ *
@@ -1113,7 +1315,11 @@
     var meta = parseStoredJSON(readFlag(STORE_META_KEY), null);
     if (!isPlainProduct(meta) || meta.chunked !== true || !meta.generation) return null;
     var count = Number(meta.chunkCount);
-    if (!isFinite(count) || count < 0) return null;
+    if (!isFinite(count) || count < 0 || Math.floor(count) !== count) return null;
+    var version = Number(meta.version);
+    if (meta.version !== undefined && meta.version !== null) {
+      if (!isFinite(version) || version < 1) return null;
+    }
     return meta;
   };
 
@@ -1132,6 +1338,16 @@
       var chunk = parseStoredJSON(raw, null);
       if (!Array.isArray(chunk)) return null;
       products = products.concat(chunk);
+    }
+
+    /* A meta that promises more products than its chunks delivered is a
+       partial write. Refuse it rather than serving a truncated catalogue as
+       if it were complete; the caller falls back to the last full mirror. */
+    if (meta.productCount !== undefined && meta.productCount !== null) {
+      var promised = Number(meta.productCount);
+      if (!isFinite(promised) || promised < 0 || products.length !== promised) {
+        return null;
+      }
     }
 
     return {
@@ -1197,19 +1413,23 @@
     if (Array.isArray(parsed)) {
       return {
         version: 1,
-        products: parsed.filter(isPlainProduct).map(sanitize).filter(isUsable),
+        products: filterStoredProducts(parsed, []),
         removed: [],
       };
     }
 
     if (!isPlainProduct(parsed)) return { version: 1, products: [], removed: [] };
 
+    var removed = Array.isArray(parsed.removed)
+      ? parsed.removed.map(String).filter(function (id) {
+          return id !== "";
+        })
+      : [];
+
     return {
       version: 1,
-      products: Array.isArray(parsed.products)
-        ? parsed.products.filter(isPlainProduct).map(sanitize).filter(isUsable)
-        : [],
-      removed: Array.isArray(parsed.removed) ? parsed.removed.map(String) : [],
+      products: filterStoredProducts(parsed.products, removed),
+      removed: removed,
     };
   };
 
@@ -1353,7 +1573,7 @@
   var openCatalogueDb = function () {
     if (idbPromise) return idbPromise;
 
-    idbPromise = new Promise(function (resolve) {
+    var opening = new Promise(function (resolve) {
       if (typeof indexedDB === "undefined" || !indexedDB) {
         resolve(null);
         return;
@@ -1369,35 +1589,67 @@
           }
         };
         request.onsuccess = function () {
-          resolve(request.result);
+          var db = request.result;
+          try {
+            db.onversionchange = function () {
+              try { db.close(); } catch (closeError) {}
+              idbPromise = null;
+            };
+          } catch (versionError) {}
+          resolve(db);
         };
         request.onerror = function () {
+          if (idbPromise === opening) idbPromise = null;
           resolve(null);
         };
         request.onblocked = function () {
+          if (idbPromise === opening) idbPromise = null;
           resolve(null);
         };
       } catch (error) {
+        if (idbPromise === opening) idbPromise = null;
         resolve(null);
       }
     });
 
+    idbPromise = opening;
+    opening.then(function (db) {
+      if (!db && typeof indexedDB !== "undefined" && indexedDB && idbPromise === opening) {
+        idbPromise = null;
+      }
+    });
     return idbPromise;
   };
 
-  var writeCatalogueDb = function (payload, updatedAt) {
-    openCatalogueDb()
+  var idbPut = function (key, record) {
+    return openCatalogueDb()
       .then(function (db) {
-        if (!db) return;
-        try {
-          var transaction = db.transaction("catalogue", "readwrite");
-          transaction.objectStore("catalogue").put(
-            { updatedAt: updatedAt, payload: payload },
-            "master"
-          );
-        } catch (error) {}
+        if (!db) return false;
+        return new Promise(function (resolve) {
+          var settled = false;
+          var finish = function (ok) {
+            if (settled) return;
+            settled = true;
+            resolve(ok);
+          };
+          try {
+            var transaction = db.transaction("catalogue", "readwrite");
+            transaction.oncomplete = function () { finish(true); };
+            transaction.onerror = function () { finish(false); };
+            transaction.onabort = function () { finish(false); };
+            transaction.objectStore("catalogue").put(record, key);
+          } catch (error) {
+            finish(false);
+          }
+        });
       })
-      .catch(function () {});
+      .catch(function () {
+        return false;
+      });
+  };
+
+  var writeCatalogueDb = function (payload, updatedAt) {
+    return idbPut("master", { updatedAt: updatedAt, payload: payload });
   };
 
   /* Recycle-bin mirror — the durable copy of `lurei_recycle_bin`. The entries
@@ -1408,18 +1660,10 @@
      bin reconciliation reads this exact shape to re-materialize entries the
      localStorage layer lost to a quota failure. */
   var writeBinMirrorDb = function (entries) {
-    openCatalogueDb()
-      .then(function (db) {
-        if (!db) return;
-        try {
-          var transaction = db.transaction("catalogue", "readwrite");
-          transaction.objectStore("catalogue").put(
-            { updatedAt: new Date().toISOString(), payload: { products: entries, removed: [] } },
-            "recycleBin"
-          );
-        } catch (error) {}
-      })
-      .catch(function () {});
+    return idbPut("recycleBin", {
+      updatedAt: new Date().toISOString(),
+      payload: { products: entries, removed: [] },
+    });
   };
 
   var readBinMirrorDb = function () {
@@ -1458,12 +1702,31 @@
       readRecycleBin().forEach(function (entry) {
         known[String(entry.id)] = true;
       });
+      /* A stale mirror may still hold an entry that was restored (or is
+         active again): never re-bin something currently live, otherwise a
+         later Empty Bin could permanently delete live stock. */
+      var activeStore = null;
+      try {
+        activeStore = readStore();
+      } catch (error) {
+        activeStore = null;
+      }
+      if (activeStore && Array.isArray(activeStore.products)) {
+        activeStore.products.forEach(function (product) {
+          if (product && product.id !== null && product.id !== undefined) {
+            known[String(product.id)] = true;
+          }
+        });
+      }
+      var blockState = makeBlockState([]);
       var missing = mirrored.filter(function (entry) {
-        return (
-          entry &&
-          isPlainProduct(entry.product) &&
-          !known[String(entry.id)]
-        );
+        if (!entry || !isPlainProduct(entry.product) || known[String(entry.id)]) return false;
+        /* A permanently purged / quarantined record is never re-materialized
+           from a stale mirror, even if the write that emptied the bin failed. */
+        return !blockReasonForProduct(entry.product, blockState, {
+          matchPurgeTitle: true,
+          matchBinTitle: true,
+        });
       });
       if (!missing.length) return false;
       var bin = readRecycleBin();
@@ -1536,31 +1799,158 @@
     idbWriteTimer = setTimeout(flushIndexedDbWrite, 150);
   };
 
+  /* Validate and normalise an IndexedDB snapshot before it is allowed to
+     replace localStorage. Schema drift, malformed payloads, quarantined rows
+     and partial snapshots are all handled here; a bad mirror can never blank
+     a live catalogue. */
+  var sanitizeMirrorPayload = function (rawPayload) {
+    var source = rawPayload;
+    if (Array.isArray(source)) source = { products: source, removed: [] };
+    if (!isPlainProduct(source) || !Array.isArray(source.products)) return null;
+
+    var removed = Array.isArray(source.removed)
+      ? source.removed.map(String).filter(function (id) { return id !== ""; })
+      : [];
+    var blockState = makeBlockState(removed);
+    var products = source.products
+      .filter(isPlainProduct)
+      .map(sanitize)
+      .filter(isUsable)
+      .filter(function (product) {
+        return !blockReasonForProduct(product, blockState, {
+          matchPurgeTitle: false,
+          matchBinTitle: false,
+        });
+      });
+
+    return {
+      version: STORE_VERSION,
+      products: products,
+      removed: removed,
+    };
+  };
+
   /* Local storage may hold an older generation after a quota failure, so the
      IndexedDB record is compared by timestamp and promoted when it is newer.
-     Returns a promise that resolves once hydration (or a no-op) is complete,
-     so the boot sequence can await it before the first render. */
+     The memo is cleared once each read settles, so a later call (cross-tab
+     notification, focus refresh) can promote an even newer record. A newer
+     but partial snapshot is merged with the live products it omitted unless
+     the mirror explicitly tombstoned them, never replacing the catalogue
+     wholesale. */
   var hydrateFromIndexedDbPromise = null;
   var hydrateFromIndexedDb = function () {
     if (hydrateFromIndexedDbPromise) return hydrateFromIndexedDbPromise;
-    hydrateFromIndexedDbPromise = readCatalogueDb()
+
+    var run = readCatalogueDb()
       .then(function (record) {
-        if (!record || !record.payload) return;
+        if (!record || typeof record !== "object" || !record.payload) return false;
+        var stamp = Number(record.updatedAt);
+        if (!isFinite(stamp) || stamp <= 0) return false;
 
-        var stamp = Number(record.updatedAt) || 0;
+        var payload = sanitizeMirrorPayload(record.payload);
+        if (!payload) return false;
+
         var local = readLocalEnvelope();
-        var current = local.updatedAt;
-
+        var current = Number(local.updatedAt) || 0;
         if (transientStore && transientStore.updatedAt > current) {
           current = transientStore.updatedAt;
         }
-        if (stamp <= current) return;
+        if (stamp <= current) return false;
 
-        persistLocal(record.payload, stamp);
+        var localStore = readStore();
+        var localCount = localStore.products.length;
+
+        /* An empty snapshot with no tombstones is the signature of a broken
+           write, not a deliberate wipe (deliberate deletes leave tombstones). */
+        if (!payload.products.length && !payload.removed.length && localCount) {
+          console.warn("[Catalogue] ignored empty IndexedDB snapshot with no tombstones.");
+          return false;
+        }
+
+        var removedSet = {};
+        payload.removed.forEach(function (id) { removedSet[id] = true; });
+        var mergedProducts = payload.products.slice();
+        var indexById = {};
+        var indexByTitle = {};
+        mergedProducts.forEach(function (product, index) {
+          var id = productIdKey(product.id);
+          var titleKey = normalizeTitle(product.title);
+          if (id) indexById[id] = index;
+          if (titleKey) indexByTitle[titleKey] = index;
+        });
+
+        if (localCount) {
+          localStore.products.forEach(function (product) {
+            var id = productIdKey(product.id);
+            var titleKey = normalizeTitle(product.title);
+            if (id && removedSet[id]) return;
+            var matchIndex = -1;
+            if (id && Object.prototype.hasOwnProperty.call(indexById, id)) {
+              matchIndex = indexById[id];
+            } else if (
+              titleKey &&
+              Object.prototype.hasOwnProperty.call(indexByTitle, titleKey)
+            ) {
+              matchIndex = indexByTitle[titleKey];
+            }
+
+            if (matchIndex === -1) {
+              /* Local row omitted by a partial newer snapshot and not
+                 tombstoned by it: keep it instead of wiping active stock. */
+              matchIndex = mergedProducts.length;
+              mergedProducts.push(product);
+              if (id) indexById[id] = matchIndex;
+              if (titleKey) indexByTitle[titleKey] = matchIndex;
+              return;
+            }
+
+            /* Same product in a newer mirror row that lost its image/gallery
+               (schema drift / partial snapshot): never blank a valid local
+               cached photo that is still recoverable. */
+            var incoming = mergedProducts[matchIndex];
+            var incomingGallery =
+              Array.isArray(incoming.images) && incoming.images.length
+                ? incoming.images
+                : [];
+            var localGallery =
+              Array.isArray(product.images) && product.images.length
+                ? product.images
+                : product.image
+                  ? [product.image]
+                  : [];
+            if (!incomingGallery.length && localGallery.length) {
+              mergedProducts[matchIndex] = Object.assign({}, incoming, {
+                image: product.image || localGallery[0],
+                images: localGallery.slice(),
+              });
+            }
+          });
+        }
+
+        if (!mergedProducts.length && localCount) {
+          console.warn("[Catalogue] ignored IndexedDB snapshot that would blank the catalogue.");
+          return false;
+        }
+
+        var finalPayload = {
+          version: STORE_VERSION,
+          products: mergedProducts,
+          removed: payload.removed,
+        };
+        persistLocal(finalPayload, stamp);
         notify();
+        return true;
       })
-      .catch(function () {});
-    return hydrateFromIndexedDbPromise;
+      .catch(function () {
+        return false;
+      });
+
+    hydrateFromIndexedDbPromise = run;
+    var release = function () {
+      if (hydrateFromIndexedDbPromise === run) hydrateFromIndexedDbPromise = null;
+    };
+    run.then(release, release);
+    return run;
   };
 
   /* ------------------------------------------------------------------ *
@@ -1614,7 +2004,10 @@
     var parsed = parseStoredJSON(readFlag(PURGE_STORAGE_KEY), []);
     if (!Array.isArray(parsed)) return [];
     return parsed.filter(function (entry) {
-      return isPlainProduct(entry) && typeof entry.title === "string" && entry.title;
+      if (!isPlainProduct(entry)) return false;
+      var hasTitle = typeof entry.title === "string" && entry.title.trim() !== "";
+      var hasId = entry.id !== undefined && entry.id !== null && String(entry.id) !== "";
+      return hasTitle || hasId;
     });
   };
 
@@ -1622,16 +2015,28 @@
     try {
       var stored = readPurgeRegistry();
       var titles = {};
+      var ids = {};
       stored.forEach(function (entry) {
-        titles[normalizeTitle(entry.title)] = true;
+        var titleKey = normalizeTitle(entry.title);
+        if (titleKey) titles[titleKey] = true;
+        var idKey = productIdKey(entry.id);
+        if (idKey) ids[idKey] = true;
       });
 
       (Array.isArray(purgedEntries) ? purgedEntries : []).forEach(function (entry) {
+        if (!isPlainProduct(entry)) return;
         var titleKey = normalizeTitle(entry.title);
-        if (!titleKey || titles[titleKey]) return;
-        titles[titleKey] = true;
+        var idKey = productIdKey(entry.id);
+        if (!titleKey && !idKey) return;
+        /* Dedupe only when both supplied keys are already recorded, so a
+           brand-new product reusing an old title still gets its own id
+           permanently blocked when it is later deleted too. */
+        if ((!titleKey || titles[titleKey]) && (!idKey || ids[idKey])) return;
+        if (titleKey) titles[titleKey] = true;
+        if (idKey) ids[idKey] = true;
         stored.push({
-          title: entry.title,
+          id: entry.id !== undefined && entry.id !== null ? entry.id : undefined,
+          title: typeof entry.title === "string" ? entry.title : "",
           reason: String(entry.reason || "dummy"),
           source: String(entry.source || ""),
           at: Date.now(),
@@ -1660,13 +2065,23 @@
    * the richer field payload wins (photos, description, badge, stock), he
    * who is richer loses nothing — the written row is the UNION of both so
    * even a partial old record cannot degrade the vault. */
-  var readVerifiedBase = function () {
+  var readVerifiedRawRows = function () {
     var parsed = parseStoredJSON(readFlag(VERIFIED_STORAGE_KEY), null);
     var rows = null;
     if (Array.isArray(parsed)) rows = parsed;
     else if (isPlainProduct(parsed) && Array.isArray(parsed.products)) rows = parsed.products;
-    if (!rows) return [];
-    return rows.filter(isPlainProduct).map(sanitize).filter(isUsable);
+    return rows || [];
+  };
+
+  var readVerifiedBase = function () {
+    var purgeState = makePurgeState();
+    return readVerifiedRawRows()
+      .filter(isPlainProduct)
+      .map(sanitize)
+      .filter(isUsable)
+      .filter(function (row) {
+        return !blockReasonForProduct(row, purgeState, { matchPurgeTitle: false });
+      });
   };
 
   /* The vault's "core": the frozen member list captured at the moment the
@@ -1740,23 +2155,27 @@
       removed[String(id)] = true;
     });
 
-    var vault = readVerifiedBase();
     /* Scrub pass: any dummy/test row that reached the vault through an older
        build (or a hand-edit) is dropped here, so the vault key itself is
        cleaned on the next merge and the junk can never re-seed the
-       storefront. Legitimate owner rows are never touched — only rows the
+       storefront. Inspect the RAW vault rows because readVerifiedBase()
+       already filters them; without that the scrub would never be counted
+       and persisted. Legitimate owner rows are never touched — only rows the
        shared dummy detector flags. */
     var scrubbedTitles = {};
-    var scrubbedVault = vault.filter(function (row) {
+    var scrubbedCount = 0;
+    readVerifiedRawRows().forEach(function (row) {
+      if (!isPlainProduct(row)) {
+        scrubbedCount++;
+        return;
+      }
       if (isDummyItem(row)) {
+        scrubbedCount++;
         var scrubKey = normalizeTitle(row.title);
         if (scrubKey) scrubbedTitles[scrubKey] = true;
-        return false;
       }
-      return true;
     });
-    var scrubbedCount = vault.length - scrubbedVault.length;
-    vault = scrubbedVault;
+    var vault = readVerifiedBase();
 
     /* The frozen member list: read it from the existing payload if the vault
        was already locked; it must never grow afterwards. */
@@ -1777,6 +2196,7 @@
       indexByTitle[normalizeTitle(row.title)] = position;
     });
 
+    var blockState = makeBlockState(removed);
     var admitted = [];
     incoming.forEach(function (entry) {
       if (isDummyItem(entry)) return;
@@ -1786,6 +2206,14 @@
       var id = clean.id === null || clean.id === undefined ? "" : String(clean.id);
       var titleKey = normalizeTitle(clean.title);
       if (id && removed[id]) return;
+      if (
+        blockReasonForProduct(clean, blockState, {
+          matchPurgeTitle: false,
+          matchBinTitle: false,
+        })
+      ) {
+        return;
+      }
 
       var position = indexById[id];
       if (position === undefined && titleKey in indexByTitle) {
@@ -1967,15 +2395,22 @@
     if (Array.isArray(parsed)) rows = parsed;
     else if (isPlainProduct(parsed) && Array.isArray(parsed.products)) rows = parsed.products;
     if (!rows) return [];
-    /* Dummy/test entries are filtered on every read, so an erroneous row
-       that slipped into "lurei_new_admin_products" can never reach the
-       storefront, the dashboard or the recovery sweep — even before the
-       next commit rewrites the registry without it. */
+    /* Dummy/test, tombstoned, recycled and permanently purged entries are
+       filtered on every read, so an erroneous row that slipped into
+       "lurei_new_admin_products" can never reach the storefront, the
+       dashboard or the recovery sweep — even before the next commit rewrites
+       the registry without it. */
+    var blockState = makeBlockState(readStore().removed);
     return rows
       .filter(isPlainProduct)
-      .filter(function (product) { return !isDummyItem(product); })
       .map(sanitize)
-      .filter(isUsable);
+      .filter(isUsable)
+      .filter(function (product) {
+        return !blockReasonForProduct(product, blockState, {
+          matchPurgeTitle: false,
+          matchBinTitle: false,
+        });
+      });
   };
 
   var writeAdminNew = function (rows) {
@@ -2007,6 +2442,7 @@
     if (Array.isArray(payload.removed)) {
       payload.removed.forEach(function (id) { removed[String(id)] = true; });
     }
+    var blockState = makeBlockState(payload.removed || []);
 
     /* Classification uses the FROZEN vault core (the verified owner base as
        it existed at first lock), not the live vault — the vault absorbs a
@@ -2021,6 +2457,14 @@
       if (!isUsable(clean)) return;
       var id = clean.id === null || clean.id === undefined ? "" : String(clean.id);
       if (id && removed[id]) return;
+      if (
+        blockReasonForProduct(clean, blockState, {
+          matchPurgeTitle: false,
+          matchBinTitle: false,
+        })
+      ) {
+        return;
+      }
       var titleKey = normalizeTitle(clean.title);
       if (titleKey && vault[titleKey]) return; /* verified base product, not new admin stock */
       if (id && vault[id]) return;
@@ -2158,6 +2602,17 @@
     /\b(test|testing|tester|dummy|placeholder|asdf|untitled|lorem ipsum)\b/i;
   var DUMMY_FLAG_KEY_PATTERN = /^(isTest|isTester|isDummy|isPlaceholder|isSample|isDemo|isExample)$/;
 
+  /* Legacy apparel/gift rows from an unrelated catalogue that once leaked in
+     from stale browser storage. The boutique's verified inventory is fine
+     jewellery only (earrings, rings, necklaces, bracelets, watches), so these
+     off-catalogue shapes are quarantined wherever they surface. */
+  var DUMMY_LEGACY_OFF_CATALOGUE_PATTERN =
+    /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|thobe|abaya|saree)\b/i;
+  /* Two-letter initials that appeared as junk placeholder rows in old caches;
+     only rejected when the row has neither a valid photo nor a description,
+     so a genuine product that happens to carry such a short name survives. */
+  var DUMMY_INITIALS_TITLES = { "mf": true, "al": true, "ob": true, "lp": true };
+
   /* Junk rows observed in live storage: exact test-entry titles (matched
      after normalization) are always junk, and a bare category word ("ring",
      "earrings"...) is junk when the row carries no photo and no copy — a
@@ -2198,16 +2653,24 @@
     var title = String(product.title || product.name || "").trim();
     if (!title) return null;
     var titleKey = normalizeTitle(title);
+    var legacyContext = [
+      title,
+      String(product.type || ""),
+      String(product.category || ""),
+    ].join(" ");
+    if (DUMMY_LEGACY_OFF_CATALOGUE_PATTERN.test(legacyContext)) {
+      return "legacy non-catalogue item: " + title;
+    }
     if (titleKey && DUMMY_EXACT_TITLES[titleKey]) {
       return "known junk test entry: " + title;
     }
     if (
       titleKey &&
-      DUMMY_BARE_CATEGORY_TITLES[titleKey] &&
+      (DUMMY_BARE_CATEGORY_TITLES[titleKey] || DUMMY_INITIALS_TITLES[titleKey]) &&
       !dummyHasAnyImage(product) &&
       !dummyHasAnyDescription(product)
     ) {
-      return "bare category title with no photo or description: " + title;
+      return "bare category/initials title with no photo or description: " + title;
     }
     if (DUMMY_TITLE_PATTERN.test(title)) return "generic seed title: " + title;
     if (DUMMY_TITLE_KEYWORD_PATTERN.test(title)) return "test keyword in title: " + title;
@@ -2297,6 +2760,22 @@
   var NON_CATALOGUE_KEY_PATTERN =
     /(^|[_\-.])(cart|wishlist|order|invoice|user|auth|login|session|currency|categor|theme|consent|visit|config|flag|log|search|form|thank)(s)?($|[_\-.0-9])/i;
 
+  /* The recovery sweep only trusts catalogue-owned keys. Unknown keys and
+     unrelated IndexedDB databases belong to other apps/features on the same
+     origin and were the path by which stale non-Lurei rows (kaftans, co-ords,
+     maxi dresses…) leaked back into the catalogue. */
+  var isCatalogueStorageKey = function (key) {
+    if (!key) return false;
+    return (
+      key === MASTER_STORAGE_KEY ||
+      key === STORE_META_KEY ||
+      key === VERIFIED_STORAGE_KEY ||
+      key === ADMIN_NEW_STORAGE_KEY ||
+      key.indexOf(STORE_CHUNK_PREFIX) === 0 ||
+      /^lurei_products(?:$|[_.-])/.test(key)
+    );
+  };
+
   var recoverFromAllStoragePromise = null;
   var recoverFromAllStorage = async function (force) {
     /* One sweep in flight at a time; overlapping invocations join it.
@@ -2307,13 +2786,58 @@
       return recoverFromAllStoragePromise;
     }
     var run = (async function () {
+      var snapshotEnvelope = readEnvelope();
+      var startStamp = Number(snapshotEnvelope && snapshotEnvelope.updatedAt) || 0;
+      if (startStamp > lastWriteStamp) lastWriteStamp = startStamp;
       var snapshot = readStore();
       var activeRemoved = snapshot.removed.slice();
+      var blockState = makeBlockState(activeRemoved);
       var merged = [];
+      var mergedRanks = [];
       var indexByKey = {};
       var removedCollector = [];
       var purgedThisRun = [];
       var layers = {};
+
+      /* Recovery layers differ in authority. The verified vault is only the
+         last-resort seed; the live store and any snapshot written after this
+         sweep began are authoritative for their product's current fields,
+         while still allowing a richer/lower layer to fill fields the winning
+         row lacks (most importantly a valid cached photo/gallery). */
+      var RECOVERY_LAYER = {
+        vault: 10,
+        registry: 30,
+        cache: 40,
+        active: 60,
+        newerMirror: 70,
+        live: 100,
+      };
+
+      var recoveryFieldMissing = function (value) {
+        if (value === null || value === undefined) return true;
+        if (typeof value === "string") return value.trim() === "";
+        if (Array.isArray(value)) return value.length === 0;
+        return false;
+      };
+
+      /* Merge two copies of the same product without ever discarding a valid
+         field the winner lacks. The winning row keeps its conflicting values. */
+      var mergeRecoveredProduct = function (base, fallback) {
+        var out = Object.assign({}, base);
+        Object.keys(fallback || {}).forEach(function (key) {
+          if (!recoveryFieldMissing(out[key])) return;
+          var value = fallback[key];
+          if (recoveryFieldMissing(value)) return;
+          out[key] = Array.isArray(value) ? value.slice() : value;
+        });
+        if (out.image && (!Array.isArray(out.images) || !out.images.length)) {
+          out.images = [out.image];
+        }
+        if (Array.isArray(out.images) && out.images.length) {
+          out.image = out.images[0];
+        }
+        return out;
+      };
 
       var scoreOf = function (product) {
         var score = 0;
@@ -2339,11 +2863,14 @@
         purgedThisRun.push({ id: entry.id == null ? "" : String(entry.id), title: title, source: source || "", reason: reason });
       };
 
-      /* Merge director: deduplicates by id AND by normalized title, and
-         on conflicts keeps the richer record (more photos, description,
-         badge, stock, stable id). Equal records prefer the higher
-         numeric id, which is the one a later save assigned. */
-      var consider = function (entry, label) {
+      /* Merge director: deduplicates by id AND by normalized title. Higher-
+         authority layers (live/active store, then a newer IndexedDB mirror)
+         keep their current field values over default/cached copies; within
+         the same layer the richer record wins, and equal records prefer the
+         higher numeric id, which is the one a later save assigned. A winning
+         row never loses a field the losing copy still has (valid image,
+         gallery, description, stock, ...). */
+      var consider = function (entry, label, rank) {
         var layer = label || "unknown";
         layers[layer] = (layers[layer] || 0) + 1;
         if (!isPlainProduct(entry)) return;
@@ -2351,10 +2878,22 @@
 
         var clean = sanitize(entry);
         if (!isUsable(clean)) return;
+        var priority = typeof rank === "number" ? rank : RECOVERY_LAYER.cache;
 
         var id = clean.id === null || clean.id === undefined ? "" : String(clean.id);
-        /* A tombstone in the live store always wins over an older cached
-           copy of the same id — the owner genuinely deleted that piece. */
+        /* Tombstones, the recycle bin and the purge registry always outrank
+           older cached copies. The active store is authoritative for a freshly
+           re-added title, so title-based purge matching only applies to the
+           external cache layers. */
+        var fromActiveStore = layer === "active store";
+        if (
+          blockReasonForProduct(clean, blockState, {
+            matchPurgeTitle: !fromActiveStore,
+            matchBinTitle: !fromActiveStore,
+          })
+        ) {
+          return;
+        }
         if (id && activeRemoved.indexOf(id) !== -1) return;
 
         var titleKey = normalizeTitle(clean.title);
@@ -2370,19 +2909,27 @@
           indexByKey[primaryKey] = merged.length;
           if (titleKey && titleKey !== primaryKey) indexByKey[titleKey] = merged.length;
           merged.push(clean);
+          mergedRanks.push(priority);
           return;
         }
 
         var current = merged[position];
+        var currentRank = mergedRanks[position] || 0;
+        var currentScore = scoreOf(current);
+        var challengerScore = scoreOf(clean);
         var takeChallenger =
-          !isDummyItem(clean) &&
-          (scoreOf(clean) > scoreOf(current) ||
-            (scoreOf(clean) === scoreOf(current) && numericIdOf(clean) > numericIdOf(current)));
+          priority > currentRank ||
+          (priority === currentRank &&
+            (challengerScore > currentScore ||
+              (challengerScore === currentScore && numericIdOf(clean) > numericIdOf(current))));
 
         if (takeChallenger) {
-          merged[position] = clean;
+          merged[position] = mergeRecoveredProduct(clean, current);
+          mergedRanks[position] = priority;
           indexByKey[primaryKey] = position;
           if (titleKey && titleKey !== primaryKey) indexByKey[titleKey] = position;
+        } else {
+          merged[position] = mergeRecoveredProduct(current, clean);
         }
       };
 
@@ -2405,13 +2952,13 @@
          simultaneously wiped. Then the live store so its records always
          survive a sweep even when every other cache is empty. */
       readVerifiedBase().forEach(function (product) {
-        consider(product, "verified vault");
+        consider(product, "verified vault", RECOVERY_LAYER.vault);
       });
       readAdminNew().forEach(function (product) {
-        consider(product, "admin registry");
+        consider(product, "admin registry", RECOVERY_LAYER.registry);
       });
       snapshot.products.forEach(function (product) {
-        consider(product, "active store");
+        consider(product, "active store", RECOVERY_LAYER.active);
       });
 
       /* Generic sweep helper: every key of a Storage area, one at a time.
@@ -2430,6 +2977,7 @@
 
         keys.forEach(function (key) {
           try {
+            if (!isCatalogueStorageKey(key)) return;
             var raw = area.getItem(key);
             if (!raw) return;
             var first = raw.charAt(0);
@@ -2440,7 +2988,9 @@
             if (key.indexOf(STORE_CHUNK_PREFIX) === 0) {
               var chunk = parseStoredJSON(raw, null);
               if (Array.isArray(chunk)) {
-                chunk.forEach(function (entry) { consider(entry, areaLabel + ": chunk"); });
+                chunk.forEach(function (entry) {
+                  consider(entry, areaLabel + ": chunk", RECOVERY_LAYER.cache);
+                });
               }
               return;
             }
@@ -2474,21 +3024,16 @@
         if (typeof sessionStorage !== "undefined") sweepArea(sessionStorage, "sessionStorage");
       } catch (error) {}
 
-      /* 3. Every IndexedDB database, every object store, every record. */
+      /* 3. The known Lurei IndexedDB mirror only (database lurei_catalogue,
+         object store catalogue). Unrelated databases on the origin are never
+         scanned, so stale products from other apps cannot leak in. */
       var listDatabases = function () {
         return new Promise(function (done) {
           try {
             if (typeof indexedDB === "undefined" || !indexedDB) { done([]); return; }
-            if (typeof indexedDB.databases !== "function") { done(["lurei_catalogue"]); return; }
-            indexedDB.databases().then(function (infos) {
-              var names = (Array.isArray(infos) ? infos : [])
-                .map(function (info) { return info && info.name; })
-                .filter(Boolean);
-              if (names.indexOf("lurei_catalogue") === -1) names.push("lurei_catalogue");
-              done(names);
-            }).catch(function () { done(["lurei_catalogue"]); });
-          } catch (error) {
             done(["lurei_catalogue"]);
+          } catch (error) {
+            done([]);
           }
         });
       };
@@ -2507,7 +3052,8 @@
             });
             if (!db) continue;
 
-            var storeNames = Array.prototype.slice.call(db.objectStoreNames || []);
+            var storeNames = Array.prototype.slice.call(db.objectStoreNames || [])
+              .filter(function (name) { return name === "catalogue"; });
             for (var storeIndex = 0; storeIndex < storeNames.length; storeIndex++) {
               var storeName = storeNames[storeIndex];
               await new Promise(function (resolveStore) {
@@ -2517,22 +3063,39 @@
                   cursorRequest.onsuccess = function (event) {
                     var cursor = event.target.result;
                     if (!cursor) { resolveStore(); return; }
+                    var recordKey = String(cursor.key === undefined ? "" : cursor.key);
                     var record = cursor.value;
-                    if (record && typeof record === "object") {
+                    if (recordKey !== "recycleBin" && record && typeof record === "object") {
+                      var recordStamp = Number(record.updatedAt) || 0;
+                      var idbRank =
+                        recordKey === "master" && recordStamp > startStamp
+                          ? RECOVERY_LAYER.newerMirror
+                          : RECOVERY_LAYER.cache;
+                      var idbLabel = "IndexedDB " + dbName + " / " + storeName;
                       if (record.payload && isPlainProduct(record.payload)) {
                         /* The known mirror record shape
                            { updatedAt, payload: { products, removed } }. */
                         var payload = record.payload;
                         if (Array.isArray(payload.products)) {
                           payload.products.forEach(function (entry) {
-                            consider(entry, "IndexedDB " + dbName + " / " + storeName);
+                            consider(entry, idbLabel, idbRank);
                           });
                         }
                         if (Array.isArray(payload.removed)) {
                           considerRemoved(payload.removed);
                         }
-                      } else {
-                        ingestValue(record, ctx, "IndexedDB " + dbName + " / " + storeName, 0);
+                      } else if (recordKey === "master") {
+                        ingestValue(
+                          record,
+                          {
+                            consider: function (entry, label) {
+                              consider(entry, label, idbRank);
+                            },
+                            considerRemoved: considerRemoved,
+                          },
+                          idbLabel,
+                          0
+                        );
                       }
                     }
                     cursor.continue();
@@ -2545,6 +3108,41 @@
           } catch (error) {}
         }
       } catch (error) {}
+
+      /* Anything written to the live store while the asynchronous mirror
+         sweep was running (IndexedDB hydration, another tab, an owner edit)
+         is newer than the snapshot this sweep started from. Re-merge that
+         live state at the highest priority and carry its tombstones before
+         writing anything back, so a slow sweep can never clobber it. */
+      var liveStamp = Number((readEnvelope() || {}).updatedAt) || 0;
+      if (liveStamp > startStamp) {
+        var liveNow = readStore();
+        liveNow.removed.forEach(function (id) {
+          var key = String(id);
+          if (key) blockState.removedIds[key] = true;
+        });
+        considerRemoved(liveNow.removed);
+        liveNow.products.forEach(function (product) {
+          consider(product, "active store", RECOVERY_LAYER.live);
+        });
+        var surviving = [];
+        var survivingRanks = [];
+        merged.forEach(function (product, index) {
+          if (
+            blockReasonForProduct(product, blockState, {
+              matchPurgeTitle: false,
+              matchBinTitle: false,
+            })
+          ) {
+            return;
+          }
+          surviving.push(product);
+          survivingRanks.push(mergedRanks[index] || 0);
+        });
+        merged = surviving;
+        mergedRanks = survivingRanks;
+        if (liveStamp > lastWriteStamp) lastWriteStamp = liveStamp;
+      }
 
       /* 4. Purge dummies that survived inside the live store's own
          records (seeded through consider() above) and persist them in
@@ -2722,6 +3320,7 @@
     var protection = verifiedProtectionList();
     if (!protection.length) return payload;
 
+    var blockState = makeBlockState(payload.removed);
     var presentById = {};
     var presentByTitle = {};
     payload.products.forEach(function (product) {
@@ -2732,6 +3331,7 @@
     });
 
     var missing = protection.filter(function (item) {
+      if (blockReasonForProduct(item, blockState, { matchBinTitle: false })) return false;
       if (payload.removed.indexOf(String(item.id)) !== -1) return false;
       var titleKey = normalizeTitle(item.title);
       return !presentById[String(item.id)] && !(titleKey && presentByTitle[titleKey]);
@@ -2753,10 +3353,22 @@
   };
 
   var writeStore = function (store) {
+    var removed = Array.isArray(store.removed) ? store.removed.map(String) : [];
+    var blockState = makeBlockState(removed);
+    var cleanProducts = (Array.isArray(store.products) ? store.products : [])
+      .filter(isPlainProduct)
+      .map(sanitize)
+      .filter(isUsable)
+      .filter(function (product) {
+        return !blockReasonForProduct(product, blockState, {
+          matchPurgeTitle: false,
+          matchBinTitle: false,
+        });
+      });
     var payload = {
       version: STORE_VERSION,
-      products: Array.isArray(store.products) ? store.products : [],
-      removed: Array.isArray(store.removed) ? store.removed : [],
+      products: cleanProducts,
+      removed: removed,
     };
     payload = reinforceWithVerifiedInventory(payload);
 
@@ -2837,29 +3449,26 @@
     var base = Array.isArray(defaults) ? defaults : [];
     var store = readStore();
     var removed = store.removed;
+    var blockState = makeBlockState(removed);
     var byId = new Map();
 
+    /* readStore() has already filtered quarantined rows, but keep the byId
+       map defensive so resolve() never revives anything through a default. */
     store.products.forEach(function (product) {
+      if (blockReasonForProduct(product, blockState, { matchPurgeTitle: false })) return;
       byId.set(String(product.id), product);
     });
 
     var merged = [];
     var seen = new Set();
 
-    /* Rows that the recovery sweep identified as dummy/test seed data are
-       permanently blocked from re-entering the catalogue through any
-       default list (Sheets payload, built-in catalogue, legacy dataset).
-       The genuine store inventory below is never touched by this filter. */
-    var purgedTitles = {};
-    readPurgeRegistry().forEach(function (entry) {
-      var purgedKey = normalizeTitle(entry.title);
-      if (purgedKey) purgedTitles[purgedKey] = true;
-    });
-
+    /* Rows that the recovery sweep identified as dummy/test/legacy data, the
+       recycle bin holds, or the purge/tombstone registries block are excluded
+       from every default list (Sheets payload, built-in catalogue, legacy
+       dataset). Genuine store inventory is handled below and is never touched
+       by this base filter. */
     base.forEach(function (product) {
-      if (isDummyItem(product)) return;
-      var baseTitleKey = normalizeTitle(product.title || product.name);
-      if (baseTitleKey && purgedTitles[baseTitleKey]) return;
+      if (blockReasonForProduct(product, blockState, { matchBinTitle: true })) return;
       var key = String(product.id);
       if (removed.indexOf(key) !== -1) return;
       var override = byId.get(key);
@@ -2871,6 +3480,7 @@
       var key = String(product.id);
       if (seen.has(key)) return;
       if (removed.indexOf(key) !== -1) return;
+      if (blockReasonForProduct(product, blockState, { matchPurgeTitle: false })) return;
       merged.push(product);
       seen.add(key);
     });
@@ -2928,11 +3538,14 @@
         dateAdded: seed.dateAdded,
       });
 
-      store.products.push(Object.assign({}, created, patch));
+      var seed = sanitize(Object.assign({}, created, patch));
+      store.products.push(seed);
       return { store: store, added: true, changed: true };
     }
 
-    store.products[index] = Object.assign({}, store.products[index], patch);
+    store.products[index] = sanitize(
+      Object.assign({}, store.products[index], patch)
+    );
     return { store: store, added: false, changed: true };
   };
 
@@ -2948,6 +3561,18 @@
     };
 
     resolve(defaults).forEach(function (product) {
+      consider(product.id);
+    });
+
+    /* Never recycle an id that still belongs to a tombstone, a binned piece,
+       a permanently purged row or the permanent vault: a new publish must not
+       overwrite an old Sheets row or collide with the recycle-bin restore. */
+    var idHistory = readStore();
+    idHistory.removed.forEach(consider);
+    var idBlocks = makeBlockState(idHistory.removed);
+    Object.keys(idBlocks.ids).forEach(consider);
+    Object.keys(idBlocks.binIds).forEach(consider);
+    readVerifiedBase().forEach(function (product) {
       consider(product.id);
     });
 
@@ -3140,6 +3765,10 @@
       if (!isUsable(product)) {
         throw new Error("A product needs a name and a price above 0 AED.");
       }
+      var blockedReason = dummyReasonFor(product);
+      if (blockedReason) {
+        throw new Error("That product cannot be published (" + blockedReason + ").");
+      }
 
       if (current.some(function (p) {
         return String(p.title).toLowerCase() === product.title.toLowerCase();
@@ -3306,11 +3935,26 @@
         binned && binned.product ? [binned.product.title] : []
       );
 
+      /* Permanently record the deleted id/title. The id keeps any stale
+         Sheets/IndexedDB/vault copy out forever; the title keeps an offline
+         Sheets delete failure from resurrecting the row as a "new" default,
+         and also blocks a stale bin mirror from re-materializing it. */
+      addToPurgeRegistry([
+        {
+          id: key,
+          title: binned && binned.product ? binned.product.title : "",
+          reason: "permanent-delete",
+          source: "recycle-bin",
+        },
+      ]);
+
       /* Re-commit the (already tombstoned) store: re-derives the admin
          registry without the purged row and rewrites the IndexedDB mirror
          with a fresh timestamp, closing every local resurrection path. */
       try {
-        commit(readStore());
+        var nextStore = readStore();
+        if (nextStore.removed.indexOf(key) === -1) nextStore.removed.push(key);
+        commit(nextStore);
       } catch (error) {}
 
       purgeProductFromSheets_(key);
@@ -3415,6 +4059,12 @@
        complete-payload rule as sanitizeImage, so truncated Base64 poison
        from the 50k-char cell cap can never enter a render path. */
     isValidImageDataUrl: isValidImageDataUrl,
+    sanitizeImage: sanitizeImage,
+    sanitizeImages: sanitizeImages,
+    isDummyItem: isDummyItem,
+    dummyReasonFor: dummyReasonFor,
+    makeBlockState: makeBlockState,
+    blockReasonForProduct: blockReasonForProduct,
     created: store.created,
     setDefaults: store.setDefaults,
     store: store,
@@ -3671,6 +4321,9 @@
     var add = function (value) {
       if (typeof value !== "string") return;
       var src = value.trim();
+      if (catalogue && typeof catalogue.sanitizeImage === "function") {
+        src = catalogue.sanitizeImage(src);
+      }
       if (src && out.indexOf(src) === -1) out.push(src);
     };
     if (product) {
@@ -5448,7 +6101,6 @@ var onGridClick = function (event) {
    * ------------------------------------------------------------------ */
   const PRODUCT_IMAGE_DIR = "./assets/products/";
   const PRODUCT_IMAGE_DIR_ALT = "./assets/products/";
-  const PRODUCT_IMAGE_FALLBACK = "./assets/products/aura-golden-stud.jpg";
 
   /** "Aura Golden Stud" -> "aura-golden-stud" */
   const slugifyProductName = (name) =>
@@ -5458,6 +6110,20 @@ var onGridClick = function (event) {
       .replace(/\s+/g, "-");
 
   const isRemoteImage = (value) => /^(https?:|data:|\/\/)/i.test(value);
+
+  /** Section-scope mirror of the storage validator: a data URL from a cached
+      product or Sheets row is only usable when its payload is structurally
+      complete; truncated cell-cap poison is dropped so resolution can move on
+      to a real cached/remote photo instead of painting a broken image. */
+  const isValidSectionDataUrl = (value) => {
+    const api = window.LureiCatalogue;
+    if (api && typeof api.isValidImageDataUrl === "function") {
+      return api.isValidImageDataUrl(value);
+    }
+    return /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*;base64,[A-Za-z0-9+/]+={0,2}$/i.test(
+      value
+    );
+  };
 
   /** Filename with any folder, query or hash stripped: ".../a b.jpg?x" -> "a b.jpg" */
   const imageFileName = (value) =>
@@ -5469,6 +6135,13 @@ var onGridClick = function (event) {
    */
   const productImageCandidates = (value, name) => {
     const raw = typeof value === "string" ? value.trim() : "";
+    if (raw && /^data:/i.test(raw)) {
+      /* Truncated / malformed data URLs are never valid candidates; let
+         resolution move on to a real cached photo or the initials mark. */
+      if (!/^data:image\//i.test(raw)) return [];
+      if (raw.indexOf(";base64,") !== -1 && !isValidSectionDataUrl(raw)) return [];
+      return [raw];
+    }
     if (raw && isRemoteImage(raw)) return [raw];
 
     let file = raw ? imageFileName(raw) : "";
@@ -5479,7 +6152,7 @@ var onGridClick = function (event) {
     } else if (!/\.[a-z0-9]+$/i.test(file)) {
       file = `${slugifyProductName(file)}.jpg`;
     }
-    if (!file) return [PRODUCT_IMAGE_FALLBACK];
+    if (!file) return [];
 
     /* Honour the folder the value already names so its own candidates are not
        pushed behind the other folder, then offer that folder as a fallback. */
@@ -5700,58 +6373,178 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
 /** Normalise unstructured sheet rows into consistent product objects. */
   const normalizeProducts = (payload) => {
     if (!Array.isArray(payload)) return [];
-    return payload
-      .map((row) => {
-        if (!row || typeof row !== "object") return null;
-        /* Accepts both the legacy lowercase spellings and the canonical
-           Title Case headers of the "Products" tab that admin publishes
-           mirror into (Product ID / Title / Price / Category / Image /
-           Description / Date Added), so a Sheets round-trip restores the
-           full record instead of dropping id, type or the shelving category. */
-        let image = row.image ?? row.img ?? row.image_url ?? row["Image URL"] ?? row["Image"] ?? null;
-        const title = row.title ?? row.name ?? row["Product Name"] ?? row["Title"] ?? null;
-        /* Cell-cap guard: a Base64 payload truncated by the Sheets 50,000-
-           character cell limit must be treated as absent, so the slug/folder
-           probe runs and the card never renders the same shared fallback
-           photo as every other poisoned row. The authoritative Base64 copy
-           always lives in the on-device store, which layers over these rows. */
-        if (
-          typeof image === "string" &&
-          /^data:image\//i.test(image.trim()) &&
-          image.indexOf(";base64,") !== -1
-        ) {
-          const api = window.LureiCatalogue;
-          const validator =
-            api && typeof api.isValidImageDataUrl === "function"
-              ? api.isValidImageDataUrl
-              : null;
-          if (!validator || !validator(image.trim())) image = null;
+    const api = window.LureiCatalogue || {};
+    const sanitizeOne = (value) => {
+      if (typeof api.sanitizeImage === "function") return api.sanitizeImage(value);
+      if (typeof value !== "string") return "";
+      const trimmed = value.trim();
+      if (!trimmed) return "";
+      if (/^data:/i.test(trimmed)) {
+        if (!/^data:image\//i.test(trimmed)) return "";
+        if (trimmed.indexOf(";base64,") !== -1 && !isValidSectionDataUrl(trimmed)) {
+          return "";
         }
-        /* First candidate is the best local guess; wireImage() retries the rest
-           if that file is missing, so a stale folder heals itself. */
-        const normalizedImage = productImageCandidates(image, title)[0];
-        return {
-          id: row.id ?? row.ID ?? row.product_id ?? row["Product ID"] ?? row["ID"],
-          title: title,
-          price: toNumber(row.price ?? row.Price ?? row["Price (AED)"]),
-          category: row.category ?? row.filter ?? row["Category"] ?? null,
-          type: row.type ?? row.kind ?? row["Type"] ?? null,
-          image: normalizedImage,
-          fallbackImage: row.fallback_image ?? row.fallbackImage ?? null,
-          description: row.description ?? row.Description ?? row.desc ?? null,
-          badge: row.badge ?? row.tag ?? row.Badge ?? null,
-          /* Kept as a whole number of pieces, or null when the source sheet has
-             no count at all - see stockOf() for why null must not become 0. */
-          stock: stockOf(row.stockCount ?? row.stock ?? row.Stock ?? row["Stock Count"] ?? row.quantity),
-          outOfStock: row.outOfStock === true,
-          /* Storage/creation stamp travels with the row when the sheet
-             provides one, so a synced product never loses its exact
-             "when was this stored?" answer. */
-          dateAdded: row.dateAdded ?? row.Added ?? row.added ?? row["Date Added"] ?? null,
-        };
-      })
-      .filter((p) => p && p.title && p.price !== null && p.price > 0)
-      .filter((p, i, arr) => arr.findIndex((x) => x.title === p.title) === i);
+        return trimmed;
+      }
+      if (isRemoteImage(trimmed)) return trimmed;
+      const relative = trimmed.replace(/^\.\//, "");
+      if (relative.indexOf("assets/images/products/") === 0) return "";
+      return relative;
+    };
+    let activeRemoved = [];
+    try {
+      const rawStore =
+        api.store && typeof api.store.raw === "function" ? api.store.raw() : null;
+      if (rawStore && Array.isArray(rawStore.removed)) activeRemoved = rawStore.removed;
+    } catch (error) {}
+    const blockState =
+      typeof api.makeBlockState === "function" ? api.makeBlockState(activeRemoved) : null;
+
+    const products = [];
+    const seenIds = {};
+    const seenTitles = {};
+
+    payload.forEach((row) => {
+      if (!row || typeof row !== "object" || Array.isArray(row)) return;
+
+      /* Accepts both the legacy lowercase spellings and the canonical
+         Title Case headers of the "Products" tab that admin publishes
+         mirror into (Product ID / Title / Price / Category / Image /
+         Description / Date Added / Images), so a Sheets round-trip restores
+         the full record instead of dropping id, type, gallery or category. */
+      const rawTitle = row.title ?? row.name ?? row["Product Name"] ?? row["Title"];
+      const title = rawTitle === null || rawTitle === undefined
+        ? ""
+        : String(rawTitle).trim();
+      const price = toNumber(row.price ?? row.Price ?? row["Price (AED)"]);
+      if (!title || price === null || price <= 0) return;
+
+      const rawPrimary =
+        row.image ?? row.img ?? row.image_url ?? row["Image URL"] ?? row["Image"] ?? null;
+      let image = "";
+      if (Array.isArray(rawPrimary)) {
+        for (let i = 0; i < rawPrimary.length && !image; i++) {
+          image = sanitizeOne(rawPrimary[i]);
+        }
+      } else {
+        image = sanitizeOne(rawPrimary);
+      }
+
+      /* Gallery from the canonical Images column (" | "-joined) and any
+         legacy array/string spellings. Each entry goes through the shared
+         complete-image validator so a cell-cap-truncated Base64 payload is
+         dropped rather than painted as broken-image poison. */
+      const images = [];
+      const addImage = (value) => {
+        const clean = sanitizeOne(value);
+        if (clean && images.indexOf(clean) === -1) images.push(clean);
+      };
+      const addGallery = (value) => {
+        if (Array.isArray(value)) {
+          value.forEach(addGallery);
+          return;
+        }
+        if (typeof value !== "string") return;
+        const text = value.trim();
+        if (!text) return;
+        if (text.indexOf("|") !== -1) {
+          text.split(/\s*\|\s*/).forEach(addImage);
+        } else {
+          addImage(text);
+        }
+      };
+      addGallery(row.images);
+      addGallery(row.Images);
+      addGallery(row.gallery);
+      addGallery(row.Gallery);
+
+      let derivedImage = "";
+      if (image) {
+        const rest = images.filter((src) => src !== image);
+        images.length = 0;
+        images.push(image);
+        rest.forEach((src) => images.push(src));
+      } else if (images.length) {
+        image = images[0];
+      } else {
+        /* No stored photo: probe the product's own slug files before ever
+           showing an initials placeholder. Never a shared fallback photo. */
+        const derived = productImageCandidates("", title).filter(
+          (candidate) => !isRemoteImage(candidate)
+        );
+        derivedImage = sanitizeOne(derived[0] || "");
+      }
+
+      const id = row.id ?? row.ID ?? row.product_id ?? row["Product ID"] ?? row["ID"];
+      const category = row.category ?? row.filter ?? row["Category"] ?? null;
+      const type = row.type ?? row.kind ?? row["Type"] ?? null;
+      const description = row.description ?? row.Description ?? row.desc ?? null;
+      const rawOutOfStock = row.outOfStock ?? row["Out Of Stock"];
+      const outOfStock =
+        rawOutOfStock === true || /^true$/i.test(String(rawOutOfStock || "").trim());
+      const product = {
+        id: id,
+        title: title,
+        price: price,
+        category: category,
+        type: type,
+        image: image || derivedImage,
+        images: images.slice(),
+        fallbackImage: sanitizeOne(row.fallback_image ?? row.fallbackImage ?? ""),
+        description: description,
+        badge: row.badge ?? row.tag ?? row.Badge ?? null,
+        /* Kept as a whole number of pieces, or null when the source sheet has
+           no count at all - see stockOf() for why null must not become 0. */
+        stock: stockOf(
+          row.stockCount ?? row.stock ?? row.Stock ?? row["Stock Count"] ?? row.quantity
+        ),
+        outOfStock: outOfStock,
+        /* Storage/creation stamp travels with the row when the sheet
+           provides one, so a synced product never loses its exact
+           "when was this stored?" answer. */
+        dateAdded:
+          row.dateAdded ?? row.Added ?? row.added ?? row["Date Added"] ?? null,
+      };
+
+      /* Purity checks see only real stored photos, not the slug fallback, so
+         bare-category / initials junk rows are still caught before healing. */
+      const checkProduct = Object.assign({}, row, product, {
+        title: product.title,
+        description: product.description,
+        image: image,
+        images: product.images,
+      });
+      if (typeof api.dummyReasonFor === "function" && api.dummyReasonFor(checkProduct)) {
+        return;
+      }
+      if (
+        blockState &&
+        typeof api.blockReasonForProduct === "function" &&
+        api.blockReasonForProduct(checkProduct, blockState, {
+          matchPurgeTitle: true,
+          matchBinTitle: true,
+        })
+      ) {
+        return;
+      }
+      if (
+        typeof api.isDummyItem === "function" &&
+        !api.dummyReasonFor &&
+        api.isDummyItem(checkProduct)
+      ) {
+        return;
+      }
+
+      const idKey = id === null || id === undefined ? "" : String(id);
+      const titleKey = title.toLowerCase().replace(/\s+/g, " ");
+      if (idKey && seenIds[idKey]) return;
+      if (titleKey && seenTitles[titleKey]) return;
+      if (idKey) seenIds[idKey] = true;
+      if (titleKey) seenTitles[titleKey] = true;
+      products.push(product);
+    });
+
+    return products;
   };
 
   /* ------------------------------------------------------------------ *
@@ -5807,6 +6600,13 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     if (typeof value !== "string") return "";
     const trimmed = value.trim();
     if (!trimmed) return "";
+    if (/^data:/i.test(trimmed)) {
+      if (!/^data:image\//i.test(trimmed)) return "";
+      if (trimmed.indexOf(";base64,") !== -1 && !isValidSectionDataUrl(trimmed)) {
+        return "";
+      }
+      return trimmed;
+    }
     if (isRemoteImage(trimmed)) return trimmed;
     const relative = trimmed.replace(/^\.\//, "");
     if (relative.indexOf(IMAGE_DEAD_FOLDER) === 0) return "";
@@ -5831,6 +6631,10 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
   };
 
   const wireImage = (img, product, onExhausted) => {
+    if (!img) return;
+    if (typeof img.__lureiWireCleanup === "function") {
+      img.__lureiWireCleanup();
+    }
     const name = (product && (product.title || product.name)) || "";
 
     /* Every stored photo joins the fallback chain: the primary cover first,
@@ -5851,20 +6655,20 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
        already complete sources and must not go through extension probing.
        If the source fails to load (network drop, or a truncated Base64 that
        slipped in before the cell-cap guards), this product falls back to its
-       OWN placeholder — never the shared fallback photo, so one broken row
-       can never paint the same wrong image across the whole grid. */
+       OWN placeholder — never a shared fallback photo, so one broken row can
+       never paint the same wrong image across the whole grid. */
     const primary = sources[0] || "";
     const attempts = [];
     const seen = {};
     const pushProbe = (candidate) => {
       const key = String(candidate).replace(/\.[^.]+$/, "");
-      if (seen[key]) return;
-      seen[key] = true;
+      if (!key || seen["p:" + key]) return;
+      seen["p:" + key] = true;
       attempts.push({ probe: key });
     };
     const pushDirect = (src) => {
-      if (seen[src]) return;
-      seen[src] = true;
+      if (!src || seen["d:" + src]) return;
+      seen["d:" + src] = true;
       attempts.push({ direct: src });
     };
 
@@ -5889,12 +6693,14 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
       return;
     }
 
-    /* Reuse a resolved URL when we have one; otherwise start at the first
-       attempt nobody has tried yet. -1 means every attempt is known dead. */
-    const attemptKey = (attempt) => attempt.probe || attempt.direct;
+    const attemptKey = (attempt) => (attempt.probe ? attempt.probe : attempt.direct);
     let index = -1;
     for (let i = 0; i < attempts.length; i++) {
-      const cached = resolvedImages.get(attemptKey(attempts[i]));
+      if (!attempts[i].probe) {
+        if (index === -1) index = i;
+        continue;
+      }
+      const cached = resolvedImages.get(attempts[i].probe);
       if (cached) {
         img.src = cached;
         return;
@@ -5907,52 +6713,84 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     }
 
     let extension = 0;
+    let disposed = false;
+
+    const removeListeners = () => {
+      img.removeEventListener("load", onLoaded);
+      img.removeEventListener("error", onFailed);
+    };
+
+    const cleanup = () => {
+      disposed = true;
+      removeListeners();
+      if (img.__lureiWireCleanup === cleanup) img.__lureiWireCleanup = null;
+    };
+    img.__lureiWireCleanup = cleanup;
+
+    const onLoaded = () => {
+      if (disposed) return;
+      removeListeners();
+      const attempt = attempts[index];
+      if (attempt && attempt.probe) {
+        resolvedImages.set(attempt.probe, img.currentSrc || img.src);
+      }
+      img.__lureiWireCleanup = null;
+    };
 
     const startAttempt = (i) => {
+      if (disposed || i < 0 || i >= attempts.length) return;
       const attempt = attempts[i];
+      if (attempt.direct) extension = 0;
+      removeListeners();
+      img.addEventListener("load", onLoaded, { once: true });
+      img.addEventListener("error", onFailed);
       if (attempt.direct) {
-        extension = 0;
         img.src = attempt.direct;
       } else {
         img.src = `${attempt.probe}.${IMAGE_EXTENSIONS[extension]}`;
       }
     };
 
-    const onLoaded = () => {
-      resolvedImages.set(attemptKey(attempts[index]), img.src);
-    };
-
     const onFailed = () => {
-      img.removeEventListener("error", onFailed);
-      img.removeEventListener("load", onLoaded);
+      if (disposed) return;
+      removeListeners();
+      const attempt = attempts[index];
+      if (!attempt) {
+        cleanup();
+        onExhausted();
+        return;
+      }
 
       /* Probed filenames can still heal across extensions; uploaded/remote
          sources have nothing to probe and die on their first error. */
-      if (attempts[index].probe && extension < IMAGE_EXTENSIONS.length - 1) {
+      if (attempt.probe && extension < IMAGE_EXTENSIONS.length - 1) {
         extension++;
-        img.src = `${attempts[index].probe}.${IMAGE_EXTENSIONS[extension]}`;
-        img.addEventListener("load", onLoaded, { once: true });
-        img.addEventListener("error", onFailed);
+        startAttempt(index);
         return;
       }
 
-      /* This attempt is exhausted - mark it dead and move to the next. */
-      resolvedImages.set(attemptKey(attempts[index]), "");
+      /* A probed missing file is remembered as dead. Direct remote/data
+         failures are not cached so a transient network drop can retry. */
+      if (attempt.probe) resolvedImages.set(attempt.probe, "");
 
       index++;
+      while (
+        index < attempts.length &&
+        attempts[index].probe &&
+        resolvedImages.get(attempts[index].probe) === ""
+      ) {
+        index++;
+      }
       if (index < attempts.length) {
         extension = 0;
         startAttempt(index);
-        img.addEventListener("load", onLoaded, { once: true });
-        img.addEventListener("error", onFailed);
         return;
       }
 
+      cleanup();
       onExhausted();
     };
 
-    img.addEventListener("load", onLoaded, { once: true });
-    img.addEventListener("error", onFailed);
     startAttempt(index);
   };
 
@@ -5978,10 +6816,6 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     img.width = 500;
     img.height = 500;
     img.loading = "lazy";
-    img.onerror = function () {
-      this.onerror = null;
-      this.src = PRODUCT_IMAGE_FALLBACK;
-    };
     wireImage(img, product, () =>
       img.replaceWith(buildPlaceholder("product-card__placeholder", product))
     );
@@ -6173,16 +7007,23 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     if (!lightboxEl) return;
     const stageImg = lightboxEl.querySelector(".lightbox__img");
     if (!stageImg) return;
+    const stage = stageImg.parentNode;
+    const oldPlaceholder = stage ? stage.querySelector(".lightbox__placeholder") : null;
+    if (oldPlaceholder) oldPlaceholder.remove();
+    stageImg.style.display = "";
     stageImg.alt = lightboxSubject || "";
     /* Local filenames heal through the shared probe exactly like card media;
-       uploaded/WebP data URLs and CDN links pass straight through. */
-    stageImg.onerror = function () {
-      this.onerror = null;
-      this.src = PRODUCT_IMAGE_FALLBACK;
-    };
+       uploaded/WebP data URLs and CDN links pass straight through. If every
+       source is genuinely dead, show this piece's initials rather than a
+       shared fallback photo. */
     wireImage(stageImg, { image: src, title: lightboxSubject }, () => {
-      stageImg.onerror = null;
-      stageImg.src = PRODUCT_IMAGE_FALLBACK;
+      stageImg.style.display = "none";
+      if (!stage) return;
+      const placeholder = document.createElement("div");
+      placeholder.className = "product-card__placeholder lightbox__placeholder";
+      placeholder.setAttribute("aria-hidden", "true");
+      placeholder.textContent = initialsOf(lightboxSubject);
+      stage.appendChild(placeholder);
     });
   };
 
@@ -7185,7 +8026,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     const out = [];
     const add = (value) => {
       if (typeof value !== "string") return;
-      const src = value.trim();
+      const src = sanitizeImageSource(value);
       if (src && out.indexOf(src) === -1) out.push(src);
     };
     if (Array.isArray(product.images)) product.images.forEach(add);
@@ -8713,6 +9554,59 @@ Thank you!`;
      reload and are never discarded by a Google Sheets refresh. */
   const catalogueStore = window.LureiCatalogue || null;
 
+  /* Union two default catalogues by id (falling back to normalized title).
+     Incoming rows update fields, but a live sync row without a stored photo
+     (only a slug guess, so `images` is empty) can never blank a valid cached
+     image/gallery already held on-device. */
+  const mergeCatalogueDefaults = (baseList, incomingList) => {
+    const merged = (Array.isArray(baseList) ? baseList : []).slice();
+    const byId = {};
+    const byTitle = {};
+    const titleKey = (value) =>
+      String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    merged.forEach((product, index) => {
+      if (!product) return;
+      if (product.id !== null && product.id !== undefined) {
+        byId[String(product.id)] = index;
+      }
+      const key = titleKey(product.title);
+      if (key) byTitle[key] = index;
+    });
+
+    (Array.isArray(incomingList) ? incomingList : []).forEach((product) => {
+      if (!product) return;
+      const idKey =
+        product.id === null || product.id === undefined ? "" : String(product.id);
+      const key = titleKey(product.title);
+      let index = idKey && idKey in byId ? byId[idKey] : undefined;
+      if (index === undefined && key && key in byTitle) index = byTitle[key];
+
+      if (index === undefined) {
+        index = merged.length;
+        merged.push(product);
+        if (idKey) byId[idKey] = index;
+        if (key) byTitle[key] = index;
+        return;
+      }
+
+      const current = merged[index] || {};
+      const next = Object.assign({}, current, product);
+      const incomingGallery = Array.isArray(product.images) && product.images.length
+        ? product.images
+        : null;
+      if (!incomingGallery && current.image) {
+        next.image = current.image;
+        if (Array.isArray(current.images) && current.images.length) {
+          next.images = current.images.slice();
+        }
+      }
+      merged[index] = next;
+      if (idKey) byId[idKey] = index;
+      if (key) byTitle[key] = index;
+    });
+    return merged;
+  };
+
   const applyCatalogue = (defaults) => {
     seedCatalogue(catalogueStore ? catalogueStore.resolve(defaults) : defaults);
   };
@@ -8749,11 +9643,16 @@ Thank you!`;
       await catalogueStore.hydrateFromIndexedDb();
     }
 
-    /* Recovered products seed the storefront before anything else. If none
-       exist, defaults stays empty so the shelf renders blank until the owner
-       adds products or Google Sheets supplies live data. */
-    var effectiveDefaults = recoveredProducts.length ? recoveredProducts : defaults;
-    if (catalogueStore && typeof catalogueStore.setDefaults === "function") catalogueStore.setDefaults(effectiveDefaults);
+    /* Recovered products layer over the built-in defaults: the shelf starts
+       with the full owner catalogue while recovered additions/edits keep
+       priority. Live Sheets rows merge into this same evolving base, never
+       replacing it with a stale closure value. */
+    var currentDefaults = recoveredProducts.length
+      ? mergeCatalogueDefaults(defaults, recoveredProducts)
+      : defaults.slice();
+    if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
+      catalogueStore.setDefaults(currentDefaults);
+    }
 
     /* Mock-first: the built-in catalogue paints before the Sheet is consulted,
        so a slow or unconfigured backend never delays the storefront. */
@@ -8771,27 +9670,34 @@ Thank you!`;
         activeFilter = selectedCat;
       }
 
-      applyCatalogue(effectiveDefaults);
+      applyCatalogue(currentDefaults);
       applyFilter(activeFilter);
       renderCartItems();
       resetCheckoutView();
 
       /* Keeps this tab in step with the admin tab and with any other tab that
-         the store change came from. */
+         the store change came from. Always resolves against the CURRENT live
+         defaults, never a stale bootstrap snapshot. */
       if (catalogueStore && typeof catalogueStore.subscribe === "function") {
-        catalogueStore.subscribe(() => applyCatalogue(effectiveDefaults));
+        catalogueStore.subscribe(() => applyCatalogue(currentDefaults));
       }
     }
 
     try {
       const live = await fetchFromSheets();
       if (live && live.length) {
-        /* The storefront re-renders; the admin pages only need the store to
-           hand the dashboard its refreshed list. */
+        /* Merge the live Sheet over the current defaults so built-in and
+           recovered pieces are never dropped, purged rows (already filtered
+           by normalizeProducts) never resurrect, and local cached images
+           survive a blank/truncated Sheets image cell. */
+        currentDefaults = mergeCatalogueDefaults(currentDefaults, live);
+        if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
+          catalogueStore.setDefaults(currentDefaults);
+        }
+        /* The storefront subscriber above re-renders; admin pages only need
+           the store to hand the dashboard its refreshed list. */
         if (isStorefront) {
-          applyCatalogue(live);
-        } else if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
-          catalogueStore.setDefaults(live);
+          applyCatalogue(currentDefaults);
         }
         window.LureiDebug.log("LUREÍ products loaded from Google Sheets.");
       }
