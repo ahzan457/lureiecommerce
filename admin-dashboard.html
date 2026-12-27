@@ -2022,6 +2022,20 @@
       const backendReady = !!(backend && typeof backend.fetchOrders === "function" && backend.isConfigured());
       const ADMIN_SESSION_KEY = "adminLoggedIn";
       const ADMIN_PREVIEW_KEY = "isAdminLoggedIn";
+      const ADMIN_TOKEN_KEY = "lurei_admin_token";
+      const ADMIN_DETAIL_KEY = "lurei_gas_admin_session";
+
+      const clearStoredAdminSession = () => {
+        try { localStorage.removeItem(ADMIN_PREVIEW_KEY); } catch {}
+        try {
+          sessionStorage.removeItem(ADMIN_SESSION_KEY);
+          sessionStorage.removeItem(ADMIN_DETAIL_KEY);
+          sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+        } catch {}
+        try {
+          if (backend && typeof backend.clearSession === "function") backend.clearSession();
+        } catch {}
+      };
 
       /* The dashboard shell requires a server-validated admin session: both
          the runtime token returned by signIn and the per-tab admin flag must
@@ -2036,15 +2050,18 @@
           ) {
             return false;
           }
-          const token = backend.getToken();
-          return !!token && !!backend.getSession();
+          const token = String(backend.getToken() || "").trim();
+          if (!token) return false;
+          if (sessionStorage.getItem(ADMIN_SESSION_KEY) !== "true") return false;
+          if (sessionStorage.getItem(ADMIN_TOKEN_KEY) !== token) return false;
+          return !!backend.getSession();
         } catch {
           return false;
         }
       };
 
       if (!hasValidAdminSession()) {
-        try { localStorage.removeItem(ADMIN_PREVIEW_KEY); } catch {}
+        clearStoredAdminSession();
         window.location.replace("admin-login.html");
         return;
       }
@@ -2367,6 +2384,22 @@
          throwing UI errors. Writes are idempotent by Order ID, so the retry
          can never duplicate or misplace a row. */
       const isTransientSyncError = (error) => {
+        const code = (error && error.code) || "";
+        if (code === "NETWORK" || code === "AUTH" || code === "STORAGE") return false;
+        if (/^API_(429|500|502|503|504)$/.test(code)) return true;
+        if (
+          code === "TIMEOUT" ||
+          code === "HTML" ||
+          code === "NON_JSON" ||
+          code === "EMPTY" ||
+          code === "HTTP_429" ||
+          code === "HTTP_500" ||
+          code === "HTTP_502" ||
+          code === "HTTP_503" ||
+          code === "HTTP_504"
+        ) {
+          return true;
+        }
         const msg = String((error && error.message) || error || "");
         return (
           /lock/i.test(msg) ||
@@ -2397,6 +2430,136 @@
         } catch (error) {
           return Promise.reject(error);
         }
+      };
+
+      const describeSyncError = (error, fallback) => {
+        if (backend && typeof backend.describeError === "function") {
+          return backend.describeError(error, fallback);
+        }
+        const raw = String((error && error.message) || error || "").trim();
+        if (/failed to fetch|networkerror|load failed|network request failed/i.test(raw)) {
+          return "Could not reach the service. Check your internet connection and try again.";
+        }
+        return raw || fallback || "Something went wrong. Please try again.";
+      };
+
+      const isAuthFailure = (error) => {
+        const code = (error && error.code) || "";
+        const message = String((error && error.message) || error || "");
+        return (
+          code === "AUTH" ||
+          /unauthorized|admin sign-in required|invalid admin credentials/i.test(message)
+        );
+      };
+
+      /* Direct-fetch fallback used only if the shared backend helpers are
+         unavailable. Mirrors gasRequest's timeout, status, empty and HTML
+         handling so a fallback can never surface a raw "Failed to fetch". */
+      const dashboardFetchWithTimeout = async (url, options, timeoutMs, label) => {
+        const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), limit);
+        try {
+          return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
+        } catch (error) {
+          if (error && error.name === "AbortError") {
+            const timeoutError = new Error((label || "The request") + " timed out.");
+            timeoutError.code = "TIMEOUT";
+            timeoutError.cause = error;
+            throw timeoutError;
+          }
+          const networkError = new Error(
+            (label || "The service") +
+              " could not be reached. Check your internet connection and try again."
+          );
+          networkError.code = "NETWORK";
+          networkError.cause = error;
+          throw networkError;
+        } finally {
+          clearTimeout(timer);
+        }
+      };
+
+      const parseAppsScriptResponse = async (response) => {
+        if (!response.ok) {
+          const statusError = new Error(
+            response.status === 404
+              ? "Google Apps Script responded with HTTP 404 (deployment not found)."
+              : "Google Apps Script responded with HTTP " + response.status
+          );
+          statusError.code = "HTTP_" + response.status;
+          throw statusError;
+        }
+        let text = "";
+        try {
+          text = await response.text();
+        } catch (readError) {
+          const readFailure = new Error("Could not read the response from Google Apps Script.");
+          readFailure.code = "NETWORK";
+          readFailure.cause = readError;
+          throw readFailure;
+        }
+        if (!text || !text.trim()) {
+          const emptyError = new Error("Google Apps Script returned an empty response.");
+          emptyError.code = "EMPTY";
+          throw emptyError;
+        }
+        if (/^\s*</.test(text) && /<!DOCTYPE|<html/i.test(text)) {
+          const htmlError = new Error("Google Apps Script returned an unexpected HTML page.");
+          htmlError.code = "HTML";
+          throw htmlError;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(text);
+        } catch (parseError) {
+          const nonJsonError = new Error("Google Apps Script returned non-JSON.");
+          nonJsonError.code = "NON_JSON";
+          throw nonJsonError;
+        }
+        if (parsed && parsed.__status && Number(parsed.__status) >= 400) {
+          const statusMessage = String(parsed.error || "Apps Script HTTP " + parsed.__status);
+          const statusFailure = new Error(statusMessage);
+          statusFailure.code =
+            Number(parsed.__status) === 401 ||
+            /unauthorized|invalid admin credentials/i.test(statusMessage)
+              ? "AUTH"
+              : "API_" + Number(parsed.__status);
+          throw statusFailure;
+        }
+        if (parsed && !Array.isArray(parsed) && parsed.error) {
+          const message = String(parsed.error);
+          const apiError = new Error(message);
+          apiError.code = /unauthorized|invalid admin credentials/i.test(message)
+            ? "AUTH"
+            : "API";
+          throw apiError;
+        }
+        return parsed;
+      };
+
+      const postAdminActionDirect = (endpoint, payload) => {
+        const bust = (url) => {
+          try {
+            const u = new URL(url, window.location.href);
+            u.searchParams.set("_t", String(Date.now()));
+            return u.toString();
+          } catch {
+            const sep = url.indexOf("?") === -1 ? "?" : "&";
+            return url + sep + "_t=" + Date.now();
+          }
+        };
+        return dashboardFetchWithTimeout(
+          bust(endpoint),
+          {
+            method: "POST",
+            cache: "no-store",
+            headers: { "Content-Type": "text/plain", Accept: "application/json" },
+            body: JSON.stringify(payload),
+          },
+          8000,
+          "Google Apps Script backend"
+        ).then(parseAppsScriptResponse);
       };
 
       /* Guards the background pollers below: a slow Sheet response must never
@@ -2430,7 +2593,17 @@
           .catch((error) => {
             lastLoadFailed = true;
             console.warn("[Orders] could not load from Google Sheets:", error && error.message);
-            if (!silent) showToast("Could not reach the order database. Showing the last known list.");
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return;
+            }
+            if (!silent) {
+              showToast(
+                "Could not load orders: " +
+                  describeSyncError(error, "order database unreachable") +
+                  " Showing the last known list."
+              );
+            }
             renderAll();
           })
           .then(() => {
@@ -2767,6 +2940,39 @@
         clearTimeout(toastTimer);
         toastEl.classList.remove("is-visible");
         toastEl.textContent = "";
+      };
+
+      let redirectingToLogin = false;
+      const handleAuthFailureRedirect = (message) => {
+        if (redirectingToLogin) return;
+        redirectingToLogin = true;
+        clearStoredAdminSession();
+        showToast(message || "Admin session expired. Please sign in again.");
+        window.setTimeout(() => window.location.replace("admin-login.html"), 900);
+      };
+
+      /* Confirms the tab's runtime token still satisfies the server before the
+         dashboard trusts its cached view. Network/endpoint failures are
+         tolerated so the orders table can surface its own error; only an
+         explicit auth refusal ends the session. */
+      const verifyBackendSession = () => {
+        if (!backend || typeof backend.health !== "function") {
+          return Promise.resolve(true);
+        }
+        return Promise.resolve()
+          .then(() => backend.health())
+          .then(() => true)
+          .catch((error) => {
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return false;
+            }
+            console.warn(
+              "[Auth] backend health check unavailable:",
+              describeSyncError(error, "network error")
+            );
+            return true;
+          });
       };
 
       /* ---------------- The two manual order actions ----------------
@@ -3292,26 +3498,7 @@
           (window.LureiOrderStatus && window.LureiOrderStatus.endpoint) ||
           "";
         if (!endpoint) return Promise.reject(new Error("APPS_SCRIPT_URL not configured"));
-        const bust = (url) => {
-          try {
-            const u = new URL(url, window.location.href);
-            u.searchParams.set("_t", String(Date.now()));
-            return u.toString();
-          } catch {
-            const sep = url.indexOf("?") === -1 ? "?" : "&";
-            return url + sep + "_t=" + Date.now();
-          }
-        };
-        const singlePost = () => fetch(bust(endpoint), {
-          method: "POST",
-          cache: "no-store",
-          headers: { "Content-Type": "text/plain", Accept: "application/json" },
-          body: JSON.stringify(payload),
-        }).then((response) => {
-          if (!response.ok) throw new Error("Google Apps Script responded with HTTP " + response.status);
-          return response.json().catch(() => ({}));
-        });
-        return withSyncRetry(singlePost);
+        return withSyncRetry(() => postAdminActionDirect(endpoint, payload));
       };
 
       /* ---------------- Interactive payment status pill ----------------
@@ -3364,26 +3551,7 @@
           (window.LureiOrderStatus && window.LureiOrderStatus.endpoint) ||
           "";
         if (!endpoint) return Promise.reject(new Error("APPS_SCRIPT_URL not configured"));
-        const bust = (url) => {
-          try {
-            const u = new URL(url, window.location.href);
-            u.searchParams.set("_t", String(Date.now()));
-            return u.toString();
-          } catch {
-            const sep = url.indexOf("?") === -1 ? "?" : "&";
-            return url + sep + "_t=" + Date.now();
-          }
-        };
-        const singlePost = () => fetch(bust(endpoint), {
-          method: "POST",
-          cache: "no-store",
-          headers: { "Content-Type": "text/plain", Accept: "application/json" },
-          body: JSON.stringify(payload),
-        }).then((response) => {
-          if (!response.ok) throw new Error("Google Apps Script responded with HTTP " + response.status);
-          return response.json().catch(() => ({}));
-        });
-        return withSyncRetry(singlePost);
+        return withSyncRetry(() => postAdminActionDirect(endpoint, payload));
       };
 
       /* One delegated handler for both live tables. Local-first: the in-memory
@@ -3424,9 +3592,15 @@
             syncOrderPaymentStatusToSheets(serverId, nextStatus)
               .catch((error) => {
                 console.warn("[Orders] payment status background sync failed:", error && error.message);
+                if (isAuthFailure(error)) {
+                  handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+                }
               });
           } catch (error) {
             console.warn("[Orders] payment status background sync failed:", error && error.message);
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+            }
           }
         }
       };
@@ -3481,7 +3655,14 @@
           .catch((error) => {
             console.warn("[Orders] status update failed:", error && error.message);
             rollback();
-            showToast("Could not save the status change. Please retry.");
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return;
+            }
+            showToast(
+              "Could not save the status change: " +
+                describeSyncError(error, "please retry.")
+            );
           });
       });
 
@@ -3598,9 +3779,15 @@
             Promise.resolve(backend.updateOrderDeliveryDate(deliveryId, nextDate))
               .catch((error) => {
                 console.warn("[Orders] delivery date background sync failed:", error && error.message);
+                if (isAuthFailure(error)) {
+                  handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+                }
               });
           } catch (error) {
             console.warn("[Orders] delivery date background sync failed:", error && error.message);
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+            }
           }
         }
       };
@@ -5027,9 +5214,13 @@
           })
           .catch((error) => {
             console.warn(
-              "[Monthly Report] could not load the server log (run the completed_orders migration):",
+              "[Monthly Report] could not load the server log:",
               error && error.message
             );
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return;
+            }
             renderAll();
           });
       };
@@ -5971,19 +6162,17 @@ const exportCSV = () => {
       });
       $("#admin-logout").addEventListener("click", () => {
         try {
-          sessionStorage.clear();
+          sessionStorage.removeItem(ADMIN_SESSION_KEY);
+          sessionStorage.removeItem(ADMIN_DETAIL_KEY);
+          sessionStorage.removeItem(ADMIN_TOKEN_KEY);
         } catch {}
-        /* The storefront preview flag also has to go: it is cleared on every
-           sign-out so a stale admin UI cannot survive. The placeholder profile
-           goes with it so index.html shows the normal customer view. */
+        /* Drop the backend session and persistent preview flag so a stale
+           token cannot bypass the next visit's guard; the placeholder profile
+           goes too so index.html shows the normal customer view. */
+        clearStoredAdminSession();
         try {
-          localStorage.removeItem("isAdminLoggedIn");
           localStorage.removeItem("lurei_user");
         } catch {}
-        /* Drop the backend session too, otherwise a cached access token would
-           let the next visit straight back in. Cleared before navigating so
-           the fresh storefront load starts genuinely signed out. */
-        if (backend && typeof backend.clearSession === "function") backend.clearSession();
         /* Landing on index.html rather than admin-login.html: signing out
            drops the admin into the clean customer storefront, which is the
            same page every visitor sees. */
@@ -6051,6 +6240,7 @@ const exportCSV = () => {
       initPeriodPickers();
       updateCurrencyUI();
       showSection("overview");
+      verifyBackendSession();
       loadArchivedOrders();
       loadOrders();
     })();

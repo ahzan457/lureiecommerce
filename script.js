@@ -23,7 +23,7 @@
   /* Deployed Google Apps Script Web App (Deploy > New deployment > Web app,
      Execute as: Me, Who has access: Anyone).
      Keep the trailing /exec - the /dev URL only works while you are editing. */
-  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzZ96UBRiEiSpq_geldn4hoiQbo08mpX3MyLxlnpFlqreuIib4gz5XVBW2yqi6TuX40/exec";
+  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzZ96UBRIEiSpq_geldn4hoiQbo08mpX3MyLxInpFlqreulIb4gz5XVBW2yqi6TuX40/exec";
 
   /* Admin credentials are never bundled in client code. The operator signs in
      through the Apps Script "signIn" action, which returns the server-held
@@ -39,8 +39,8 @@
   };
 
   const writeAdminToken = (token) => {
+    const value = String(token || "").trim();
     try {
-      const value = String(token || "").trim();
       if (value) sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, value);
       else sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
     } catch {}
@@ -56,6 +56,91 @@
     CONTACT_WHATSAPP: "971525303886",
     CONTACT_PHONE_DISPLAY: "+971 52 530 3886",
     SMS_WEBHOOK_URL: "https://api.brevo.com/v3/sms", // SMS alert API — sends to +971525303886 on inquiries/orders
+  };
+
+  const makeCodedError = (message, code, cause) => {
+    const error = new Error(message);
+    error.code = code;
+    if (cause !== undefined) error.cause = cause;
+    return error;
+  };
+
+  /* Every external request goes through this wrapper so a hung or blocked
+     connection fails with a clear, coded error instead of an indefinite
+     spinner or a raw browser "Failed to fetch" TypeError. */
+  const fetchWithTimeout = async (url, options, timeoutMs, label) => {
+    const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), limit);
+    try {
+      return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
+    } catch (error) {
+      if (error && error.name === "AbortError") {
+        throw makeCodedError(
+          (label || "The request") + " timed out after " + Math.max(1, Math.round(limit / 1000)) + "s.",
+          "TIMEOUT",
+          error
+        );
+      }
+      throw makeCodedError(
+        (label || "The service") +
+          " could not be reached. Check your internet connection and try again.",
+        "NETWORK",
+        error
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  /* Converts any fetch/Apps Script failure into an operator-readable message
+     that distinguishes network/CORS/redirect/deployment failures from bad
+     admin credentials. Never leaks raw "Failed to fetch". */
+  const normalizeErrorMessage = (error, fallback) => {
+    const raw = String((error && error.message) || error || "").trim();
+    const code = (error && error.code) || "";
+    if (/invalid admin credentials|invalid credentials|unauthorized/i.test(raw)) {
+      return "Invalid Admin Email or Password.";
+    }
+    if (code === "TIMEOUT" || /timed out|timeout|aborted/i.test(raw)) {
+      return raw || "The request timed out. Please try again.";
+    }
+    if (
+      code === "NETWORK" ||
+      /failed to fetch|networkerror|load failed|network request failed/i.test(raw)
+    ) {
+      return /failed to fetch|networkerror|load failed|network request failed/i.test(raw)
+        ? "Could not reach the service. Check your internet connection and try again."
+        : raw || "Could not reach the service. Check your internet connection and try again.";
+    }
+    if (code === "HTTP_404" || /HTTP 404|deployment.*not found|does not exist/i.test(raw)) {
+      return "Admin service unavailable (HTTP 404): the Apps Script deployment was not found. Redeploy the Web App and update APPS_SCRIPT_URL.";
+    }
+    if (code === "HTML") {
+      return "The service returned an unexpected HTML page. Confirm the Apps Script Web App is deployed with access set to 'Anyone' and try again.";
+    }
+    if (code === "EMPTY") {
+      return "The service returned an empty response. Please try again in a moment.";
+    }
+    if (code === "NON_JSON") {
+      return "The service returned an unreadable response. Please try again in a moment.";
+    }
+    if (code === "STORAGE") {
+      return raw || "The session could not be saved in this browser.";
+    }
+    return raw || fallback || "Something went wrong. Please try again.";
+  };
+
+  const authErrorMessage = (error) => {
+    const raw = String((error && error.message) || error || "");
+    const code = (error && error.code) || "";
+    if (/invalid admin credentials|invalid credentials/i.test(raw)) {
+      return "Invalid Admin Email or Password.";
+    }
+    if (code === "NETWORK") {
+      return "Could not reach the admin service. Check your internet connection; if the Apps Script Web App is live, confirm it is deployed with access 'Anyone' (the browser may be blocking a redirect/CORS response).";
+    }
+    return normalizeErrorMessage(error, "Invalid Admin Email or Password.");
   };
 
 /* Brevo v3 — welcome emails on newsletter signup (Transactional v3 API key) */
@@ -360,10 +445,14 @@
   const unwrapGas = (payload) => {
     const status = payload && payload.__status;
     if (status && Number(status) >= 400) {
-      throw new Error((payload && payload.error) || `Apps Script HTTP ${status}`);
+      const message = String((payload && payload.error) || `Apps Script HTTP ${status}`);
+      const authish = Number(status) === 401 || /unauthorized|invalid admin credentials/i.test(message);
+      throw makeCodedError(message, authish ? "AUTH" : "API_" + Number(status));
     }
     if (payload && !Array.isArray(payload) && payload.error) {
-      throw new Error(String(payload.error));
+      const message = String(payload.error);
+      const authish = /unauthorized|invalid admin credentials/i.test(message);
+      throw makeCodedError(message, authish ? "AUTH" : "API");
     }
     return payload;
   };
@@ -380,6 +469,22 @@
        error pages, 429/5xx) are retried once after 1s instead of surfacing
        as UI errors. Writes stay idempotent by Order ID, so the retry is safe. */
     const isTransientGasError = (err) => {
+      const code = (err && err.code) || "";
+      if (code === "NETWORK" || code === "AUTH" || code === "STORAGE") return false;
+      if (/^API_(429|500|502|503|504)$/.test(code)) return true;
+      if (
+        code === "TIMEOUT" ||
+        code === "HTML" ||
+        code === "NON_JSON" ||
+        code === "EMPTY" ||
+        code === "HTTP_429" ||
+        code === "HTTP_500" ||
+        code === "HTTP_502" ||
+        code === "HTTP_503" ||
+        code === "HTTP_504"
+      ) {
+        return true;
+      }
       const msg = String((err && err.message) || err || "");
       return (
         /lock/i.test(msg) ||
@@ -404,16 +509,14 @@
 
     const attempt = async () => {
       const endpoint = withBuster(gasEndpoint(action, withKey));
-      if (!endpoint) throw new Error("APPS_SCRIPT_URL not configured");
+      if (!endpoint) throw makeCodedError("APPS_SCRIPT_URL not configured", "CONFIG");
 
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), CONFIG.REQUEST_TIMEOUT_MS);
-      try {
-        const response = body
-          ? await fetch(endpoint, {
+      const response = body
+        ? await fetchWithTimeout(
+            endpoint,
+            {
               method: "POST",
               cache: "no-store",
-              signal: controller.signal,
               /* text/plain keeps this a CORS-simple request: application/json
                  triggers a preflight OPTIONS the Apps Script endpoint never
                  answers, so every admin write fails before it is sent. The
@@ -423,34 +526,59 @@
               body: JSON.stringify(
                 withKey ? Object.assign({ apiKey: runtimeToken }, body) : body
               ),
-            })
-          : await fetch(endpoint, {
+            },
+            CONFIG.REQUEST_TIMEOUT_MS,
+            "Google Apps Script backend"
+          )
+        : await fetchWithTimeout(
+            endpoint,
+            {
               method: "GET",
               cache: "no-store",
-              signal: controller.signal,
               headers: { Accept: "application/json" },
-            });
+            },
+            CONFIG.REQUEST_TIMEOUT_MS,
+            "Google Apps Script backend"
+          );
 
-        if (!response.ok) {
-          throw new Error(`Google Apps Script responded with HTTP ${response.status}`);
-        }
-        const text = await response.text();
-        /* Apps Script quota/lock failures arrive as an HTML error page with
-           HTTP 200 — detect the markup and treat it as transient so the
-           retry below fires instead of JSON.parse throwing a confusing error. */
-        if (/^\s*</.test(text) && /<!DOCTYPE|<html/i.test(text)) {
-          throw new Error("Apps Script returned a transient HTML error page; retrying");
-        }
-        let parsed;
-        try {
-          parsed = JSON.parse(text);
-        } catch {
-          throw new Error("Apps Script returned non-JSON; retrying");
-        }
-        return unwrapGas(parsed);
-      } finally {
-        clearTimeout(timer);
+      if (!response.ok) {
+        const status = response.status;
+        throw makeCodedError(
+          status === 404
+            ? "Google Apps Script responded with HTTP 404 (deployment not found)."
+            : `Google Apps Script responded with HTTP ${status}`,
+          "HTTP_" + status
+        );
       }
+      let text = "";
+      try {
+        text = await response.text();
+      } catch (readError) {
+        throw makeCodedError(
+          "Could not read the response from Google Apps Script.",
+          "NETWORK",
+          readError
+        );
+      }
+      if (!text || !text.trim()) {
+        throw makeCodedError("Google Apps Script returned an empty response.", "EMPTY");
+      }
+      /* Apps Script quota/lock failures arrive as an HTML error page with
+         HTTP 200 — detect the markup and treat it as transient so the
+         retry below fires instead of JSON.parse throwing a confusing error. */
+      if (/^\s*</.test(text) && /<!DOCTYPE|<html/i.test(text)) {
+        throw makeCodedError(
+          "Apps Script returned a transient HTML error page; retrying",
+          "HTML"
+        );
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw makeCodedError("Apps Script returned non-JSON; retrying", "NON_JSON");
+      }
+      return unwrapGas(parsed);
     };
 
     try {
@@ -502,25 +630,66 @@
        requires the server to return its runtime ADMIN_API_KEY token. Only
        after a token arrives do we raise the admin flag + session detail. */
     signIn: async (email, password) => {
-      if (!gasConfigured()) throw new Error("APPS_SCRIPT_URL not configured.");
-      const data = await gasRequest("signIn", { email, password });
+      if (!gasConfigured()) {
+        throw makeCodedError("APPS_SCRIPT_URL is not configured.", "CONFIG");
+      }
+      let data;
+      try {
+        data = await gasRequest("signIn", { email, password });
+      } catch (error) {
+        try {
+          writeAdminToken("");
+          sessionStorage.removeItem(ADMIN_SESSION_KEY);
+          sessionStorage.removeItem(SESSION_DETAIL_KEY);
+        } catch {}
+        throw makeCodedError(
+          normalizeErrorMessage(error, "Invalid Admin Email or Password."),
+          (error && error.code) || "AUTH"
+        );
+      }
       const session = data && data.session ? data.session : data;
       const token =
         session && typeof session.token === "string" ? session.token.trim() : "";
       if (!token) {
-        throw new Error("Admin sign-in did not return a server token.");
+        throw makeCodedError("Admin sign-in did not return a server token.", "AUTH");
       }
       const detail = {
         role: (session && session.role) || "admin",
         email: (session && session.email) || String(email || "").trim(),
       };
+      let stored = false;
       try {
         writeAdminToken(token);
         sessionStorage.setItem(ADMIN_SESSION_KEY, "true");
         sessionStorage.setItem(SESSION_DETAIL_KEY, JSON.stringify(detail));
+        stored =
+          readAdminToken() === token &&
+          sessionStorage.getItem(ADMIN_SESSION_KEY) === "true";
       } catch {}
+      if (!stored) {
+        try {
+          sessionStorage.removeItem(ADMIN_SESSION_KEY);
+          sessionStorage.removeItem(SESSION_DETAIL_KEY);
+          sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+        } catch {}
+        throw makeCodedError(
+          "Admin session could not be saved in this browser. Allow site storage and try again.",
+          "STORAGE"
+        );
+      }
       return { session: Object.assign({ token }, detail), ...detail };
     },
+
+    /* Server-verified session probe. Used by the dashboard to catch a revoked
+       or rotated ADMIN_API_KEY before showing stale data. */
+    health: async () => {
+      if (!gasConfigured()) throw makeCodedError("APPS_SCRIPT_URL not configured.", "CONFIG");
+      if (!readAdminToken()) throw makeCodedError("Admin sign-in required.", "AUTH");
+      return gasRequest("health", null, true);
+    },
+
+    describeError: (error, fallback) => normalizeErrorMessage(error, fallback),
+    describeAuthError: (error) => authErrorMessage(error),
 
     /* Shopper checkout — public by design, so this sends no api key.
        Tries a confirmed CORS-simple POST first (text/plain + no-store +
@@ -595,15 +764,26 @@
         const confirmed = await gasRequest("insertOrder", payload);
         return { ok: true, confirmed: true, response: confirmed };
       } catch (confirmedError) {
-        /* Fall back to opaque fire-and-forget so the order still reaches the
-           Sheet when the confirmed read is blocked; only a network failure
-           rejects from here. */
-        await fetch(bust(gasEndpoint("insertOrder")), {
-          method: "POST",
-          mode: "no-cors",
-          headers: { "Content-Type": "text/plain" },
-          body: JSON.stringify(payload),
-        });
+        const code = (confirmedError && confirmedError.code) || "";
+        /* Only a genuine network/timeout failure is a fallback candidate.
+           An HTTP / API / HTML / empty response means the server answered and
+           refused, so silently retrying opaque would hide a real error. */
+        if (code !== "NETWORK" && code !== "TIMEOUT") throw confirmedError;
+        try {
+          await fetchWithTimeout(
+            bust(gasEndpoint("insertOrder")),
+            {
+              method: "POST",
+              mode: "no-cors",
+              headers: { "Content-Type": "text/plain" },
+              body: JSON.stringify(payload),
+            },
+            CONFIG.REQUEST_TIMEOUT_MS,
+            "Order service"
+          );
+        } catch (fallbackError) {
+          throw confirmedError;
+        }
         return { ok: true, unconfirmed: true };
       }
     },
@@ -784,15 +964,35 @@
       }
       const url = endpoint();
       if (!url) return Promise.reject(new Error("APPS_SCRIPT_URL not configured"));
-      return fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain", Accept: "application/json" },
-        body: JSON.stringify(Object.assign({}, payload, { apiKey: token })),
-      }).then((response) => {
+      return fetchWithTimeout(
+        url,
+        {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "text/plain", Accept: "application/json" },
+          body: JSON.stringify(Object.assign({}, payload, { apiKey: token })),
+        },
+        CONFIG.REQUEST_TIMEOUT_MS,
+        "Google Apps Script backend"
+      ).then((response) => {
         if (!response.ok) {
-          throw new Error(`Google Apps Script responded with HTTP ${response.status}`);
+          throw makeCodedError(
+            `Google Apps Script responded with HTTP ${response.status}`,
+            "HTTP_" + response.status
+          );
         }
-        return response.json().catch(() => ({}));
+        return response.text().then((text) => {
+          if (!text || !text.trim()) {
+            throw makeCodedError("Google Apps Script returned an empty response.", "EMPTY");
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            throw makeCodedError("Google Apps Script returned non-JSON.", "NON_JSON");
+          }
+          return unwrapGas(parsed);
+        });
       });
     };
 
@@ -7130,23 +7330,35 @@ var onGridClick = function (event) {
     try {
       const endpoint = CONFIG.SMS_WEBHOOK_URL.trim();
       if (!endpoint) return Promise.resolve();
-      return fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Accept: "application/json",
-          "api-key": BREVO_CONFIG.apiKey,
+      return fetchWithTimeout(
+        endpoint,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json",
+            "api-key": BREVO_CONFIG.apiKey,
+          },
+          body: JSON.stringify({
+            type: "transactional",
+            unicodeEnabled: true,
+            sender: "LUREI",
+            recipient: `+${CONFIG.CONTACT_WHATSAPP}`,
+            content,
+            tag: "lurei-alert",
+          }),
         },
-        body: JSON.stringify({
-        
-          type: "transactional",
-          unicodeEnabled: true,
-          sender: "LUREI",
-          recipient: `+${CONFIG.CONTACT_WHATSAPP}`,
-          content,
-          tag: "lurei-alert",
-        }),
-      }).catch(() => {});
+        8000,
+        "SMS alert service"
+      )
+        .then((response) => {
+          if (!response.ok) {
+            console.warn("[SMS] alert service responded with HTTP " + response.status);
+          }
+        })
+        .catch((error) => {
+          console.warn("[SMS] alert not delivered:", error && error.message ? error.message : error);
+        });
     } catch {
       return Promise.resolve();
     }
@@ -9955,22 +10167,35 @@ Thank you!`;
     }, 500);
 
     /* Order alert email to lureiaccessories@gmail.com (FormSubmit) */
-    fetch(`https://formsubmit.co/ajax/${CONFIG.CONTACT_EMAIL}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        name,
-        email,
-        phone,
-        address,
-        payment: paymentLabel,
-        orderId,
-        message: waMessage,
-        _subject: `New LUREÍ order ${orderId} from ${name}`,
-        _template: "table",
-        _captcha: "false",
-      }),
-    }).catch(() => {});
+    fetchWithTimeout(
+      `https://formsubmit.co/ajax/${CONFIG.CONTACT_EMAIL}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          name,
+          email,
+          phone,
+          address,
+          payment: paymentLabel,
+          orderId,
+          message: waMessage,
+          _subject: `New LUREÍ order ${orderId} from ${name}`,
+          _template: "table",
+          _captcha: "false",
+        }),
+      },
+      10000,
+      "Order alert email service"
+    )
+      .then((response) => {
+        if (!response.ok) {
+          console.warn("[Orders] alert email service responded with HTTP " + response.status);
+        }
+      })
+      .catch((error) => {
+        console.warn("[Orders] alert email not sent:", error && error.message ? error.message : error);
+      });
 
     /* Order SMS alert to the boutique (Brevo v3 SMS) */
     sendSmsAlert(
@@ -10352,11 +10577,29 @@ Thank you!`;
     event.stopPropagation();
 
     const form = event.target;
+    if (form.dataset && form.dataset.sending === "1") return;
 
     if (form.checkValidity && !form.checkValidity()) {
       if (form.reportValidity) form.reportValidity();
       return;
     }
+
+    if (form.dataset) form.dataset.sending = "1";
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const originalSubmitHTML = submitBtn ? submitBtn.innerHTML : "";
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.setAttribute("aria-busy", "true");
+      submitBtn.textContent = "SENDING...";
+    }
+    const restoreSubmit = () => {
+      if (submitBtn && submitBtn.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.removeAttribute("aria-busy");
+        submitBtn.innerHTML = originalSubmitHTML;
+      }
+      if (form.dataset) form.dataset.sending = "";
+    };
 
     const field = (name) => {
       const el = form.querySelector(`[name="${name}"]`);
@@ -10381,20 +10624,34 @@ Thank you!`;
     window.open(waUrl, "_blank", "noopener,noreferrer");
 
     /* Trigger 2 — Email alert to lureiaccessories@gmail.com (FormSubmit AJAX) */
-    fetch(`https://formsubmit.co/ajax/${CONFIG.CONTACT_EMAIL}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        name,
-        email,
-        phone,
-        message,
-        _subject: `New LUREÍ Dubai customer inquiry from ${name}`,
-        _template: "table",
-        _body: messageTemplate,
-        _captcha: "false",
-      }),
-    }).catch(() => {});
+    fetchWithTimeout(
+      `https://formsubmit.co/ajax/${CONFIG.CONTACT_EMAIL}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({
+          name,
+          email,
+          phone,
+          message,
+          _subject: `New LUREÍ Dubai customer inquiry from ${name}`,
+          _template: "table",
+          _body: messageTemplate,
+          _captcha: "false",
+        }),
+      },
+      10000,
+      "Contact email service"
+    )
+      .then((response) => {
+        if (!response.ok) {
+          console.warn("[Contact] inquiry email service responded with HTTP " + response.status);
+        }
+      })
+      .catch((error) => {
+        console.warn("[Contact] inquiry email not sent:", error && error.message ? error.message : error);
+      })
+      .finally(restoreSubmit);
 
     /* Trigger 3 — SMS alert to the boutique (Brevo v3 SMS) */
     sendSmsAlert(
@@ -10710,6 +10967,7 @@ Thank you!`;
     if (form) {
       form.addEventListener("submit", (event) => {
         event.preventDefault();
+        if (form.dataset && form.dataset.submitting === "1") return;
 
         const nameInput = form.querySelector("#newsletter-name");
         const emailInput = form.querySelector("#newsletter-email");
@@ -10725,6 +10983,7 @@ Thank you!`;
 
         const submitBtn = form.querySelector("#newsletter-submit");
         const originalButtonHTML = submitBtn ? submitBtn.innerHTML : "";
+        if (form.dataset) form.dataset.submitting = "1";
         if (submitBtn) {
           submitBtn.disabled = true;
           submitBtn.setAttribute("aria-busy", "true");
@@ -10734,18 +10993,23 @@ Thank you!`;
         let sendPromise;
         if (FORMSPREE_FORM_ID) {
           /* Formspree: forwards subscriber data straight to the linked inbox. */
-          sendPromise = fetch("https://formspree.io/f/" + FORMSPREE_FORM_ID, {
-            method: "POST",
-            headers: {
-              "accept": "application/json",
-              "content-type": "application/json",
+          sendPromise = fetchWithTimeout(
+            "https://formspree.io/f/" + FORMSPREE_FORM_ID,
+            {
+              method: "POST",
+              headers: {
+                "accept": "application/json",
+                "content-type": "application/json",
+              },
+              body: JSON.stringify({
+                name: nameValue || "Valued Customer",
+                email: emailValue,
+                _subject: "New LUREÍ Circle subscriber",
+              }),
             },
-            body: JSON.stringify({
-              name: nameValue || "Valued Customer",
-              email: emailValue,
-              _subject: "New LUREÍ Circle subscriber",
-            }),
-          })
+            12000,
+            "Newsletter service"
+          )
             .then((response) => {
               if (!response.ok) {
                 return response.json().catch(() => null).then((err) => {
@@ -10776,15 +11040,20 @@ Thank you!`;
             htmlContent: htmlContent,
           };
 
-          sendPromise = fetch(BREVO_CONFIG.endpoint, {
-            method: "POST",
-            headers: {
-              "accept": "application/json",
-              "api-key": BREVO_CONFIG.apiKey,
-              "content-type": "application/json",
+          sendPromise = fetchWithTimeout(
+            BREVO_CONFIG.endpoint,
+            {
+              method: "POST",
+              headers: {
+                "accept": "application/json",
+                "api-key": BREVO_CONFIG.apiKey,
+                "content-type": "application/json",
+              },
+              body: JSON.stringify(payload),
             },
-            body: JSON.stringify(payload),
-          }).then((response) => {
+            12000,
+            "Newsletter service"
+          ).then((response) => {
             if (!response.ok) {
               return response.json().catch(() => null).then((err) => {
                 throw new Error((err && err.message) || "Brevo responded with status " + response.status);
@@ -10804,6 +11073,7 @@ Thank you!`;
             showLureiToast("Something went wrong. Please try again.", "error");
           })
           .finally(() => {
+            if (form.dataset) form.dataset.submitting = "";
             if (submitBtn) {
               submitBtn.disabled = false;
               submitBtn.removeAttribute("aria-busy");
@@ -11145,8 +11415,10 @@ Thank you!`;
        ADMIN_PASSWORD and returns the runtime admin token, which the storefront
        only stores after success. Failure leaves the shopper view untouched. */
     if (adminForm) {
+      let adminSignInBusy = false;
       adminForm.addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (adminSignInBusy) return;
         const email = adminEmail ? adminEmail.value.trim() : "";
         const pw = adminPw ? adminPw.value : "";
         if (!email || !pw) {
@@ -11156,10 +11428,29 @@ Thank you!`;
         if (!backend || typeof backend.signIn !== "function") {
           return showLureiToast("Admin sign-in is unavailable.", "error");
         }
+        const submitBtn = adminForm.querySelector('button[type="submit"]');
+        const originalBtnHTML = submitBtn ? submitBtn.innerHTML : "";
+        adminSignInBusy = true;
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.setAttribute("aria-busy", "true");
+          submitBtn.textContent = "AUTHENTICATING...";
+        }
         try {
           const result = await backend.signIn(email, pw);
+          const token =
+            (result && result.token) ||
+            (result && result.session && result.session.token) ||
+            (typeof backend.getToken === "function" ? backend.getToken() : "");
+          if (!token) {
+            throw makeCodedError("Admin sign-in did not return a server token.", "AUTH");
+          }
+          try {
+            sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, token);
+            sessionStorage.setItem("adminLoggedIn", "true");
+          } catch {}
           if (!grantAdminSession((result && result.email) || email)) {
-            throw new Error("Admin session could not be established.");
+            throw makeCodedError("Admin session could not be established.", "STORAGE");
           }
           closeAuthModal();
           window.location.href = "admin-dashboard.html";
@@ -11167,10 +11458,18 @@ Thank you!`;
           try {
             if (typeof backend.clearSession === "function") backend.clearSession();
           } catch {}
-          showLureiToast(
-            (error && error.message) || "Invalid Admin Email or Password!",
-            "error"
-          );
+          const message =
+            typeof backend.describeAuthError === "function"
+              ? backend.describeAuthError(error)
+              : authErrorMessage(error);
+          showLureiToast(message || "Invalid Admin Email or Password.", "error");
+        } finally {
+          adminSignInBusy = false;
+          if (submitBtn) {
+            submitBtn.disabled = false;
+            submitBtn.removeAttribute("aria-busy");
+            submitBtn.innerHTML = originalBtnHTML;
+          }
         }
       });
     }

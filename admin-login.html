@@ -332,6 +332,7 @@
       const statusEl = document.getElementById("admin-login-status");
       const submitBtn = document.getElementById("admin-login-submit");
       const toggleBtn = document.getElementById("password-toggle");
+      let submitting = false;
 
       toggleBtn.addEventListener("click", () => {
         const reveal = passwordInput.type === "password";
@@ -359,6 +360,10 @@
          admin token/session is dropped and both fields are emptied. */
       const resetLoginForm = () => {
         clearAdminState();
+        submitting = false;
+        submitBtn.disabled = false;
+        submitBtn.removeAttribute("aria-busy");
+        submitBtn.textContent = "Sign In";
         form.reset();
         blankFields();
         setStatus("");
@@ -381,12 +386,13 @@
 
       form.addEventListener("submit", (event) => {
         event.preventDefault();
+        if (submitting) return;
 
         const email = emailInput.value.trim();
         const password = passwordInput.value;
 
         if (!email || !password) {
-          setStatus("Invalid Admin Credentials!");
+          setStatus("Invalid Admin Email or Password.");
           return;
         }
         if (!backendReady) {
@@ -394,13 +400,15 @@
           return;
         }
 
+        submitting = true;
         submitBtn.disabled = true;
+        submitBtn.setAttribute("aria-busy", "true");
         submitBtn.textContent = "AUTHENTICATING...";
         setStatus("Verifying credentials...", true);
 
         clearAdminState();
-        backend
-          .signIn(email, password)
+        Promise.resolve()
+          .then(() => backend.signIn(email, password))
           .then((result) => {
             const token =
               (result && result.token) ||
@@ -410,13 +418,31 @@
               throw new Error("Admin sign-in did not return a server token.");
             }
             try {
+              sessionStorage.setItem("lurei_admin_token", token);
               sessionStorage.setItem(ADMIN_SESSION_KEY, "true");
+              sessionStorage.setItem(
+                "lurei_gas_admin_session",
+                JSON.stringify({
+                  role: (result && result.role) || "admin",
+                  email: (result && result.email) || email,
+                })
+              );
               /* Persistent admin-preview flag, matching the Admin Access tab in
                  index.html: it is only raised after a server-validated sign-in
                  returned a runtime token. */
               localStorage.setItem("isAdminLoggedIn", "true");
             } catch {
               /* Private-mode storage failures still allow this tab to continue. */
+            }
+            const verifiedToken =
+              typeof backend.getToken === "function" ? backend.getToken() : token;
+            const verifiedSession =
+              typeof backend.getSession === "function" ? backend.getSession() : null;
+            if (!verifiedToken || !verifiedSession) {
+              clearAdminState();
+              throw new Error(
+                "Admin session could not be saved in this browser. Allow site storage and try again."
+              );
             }
             setStatus("Verified. Opening dashboard...", true);
             window.setTimeout(() => {
@@ -425,9 +451,15 @@
           })
           .catch((error) => {
             clearAdminState();
+            submitting = false;
             submitBtn.disabled = false;
+            submitBtn.removeAttribute("aria-busy");
             submitBtn.textContent = "Sign In";
-            setStatus((error && error.message) || "Invalid Admin Credentials!");
+            const message =
+              typeof backend.describeAuthError === "function"
+                ? backend.describeAuthError(error)
+                : (error && error.message) || "Invalid Admin Email or Password.";
+            setStatus(message);
             blankFields();
             emailInput.focus();
           });
