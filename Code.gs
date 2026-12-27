@@ -7,13 +7,16 @@
  *   2. Deploy > Manage deployments > New version (keep the same /exec URL —
  *      clients use it verbatim, so the URL must not change).
  *
- * LOCK DOWN (recommended)
+ * LOCK DOWN (required)
  *   Project Settings > Script Properties, add:
- *     ADMIN_API_KEY      — required for every admin write once set.
+ *     ADMIN_API_KEY      — server runtime admin token, required by every
+ *                          admin read/write/delete/sync action and returned
+ *                          by a successful signIn.
  *     ADMIN_EMAIL        — operator login for the signIn action.
  *     ADMIN_PASSWORD     — operator password for the signIn action.
- *   Until ADMIN_API_KEY is set, admin writes are accepted without a key so
- *   a fresh deploy works immediately; reads were already public by design.
+ *   Fail-closed: until the key and credentials are configured, every admin
+ *   endpoint and signIn refuses. Public by design: GET ?action=products and
+ *   POST insertOrder only.
  *
  * SCHEMA
  *   The Orders sheet uses its literal Title Case headers
@@ -22,22 +25,26 @@
  *   write resolves headers dynamically and falls back across spellings
  *   (Title Case / camelCase / snake_case), so column order never matters
  *   and extra columns are ignored rather than clobbered.
+ *   The Products sheet is validated server-side against the 50-row verified
+ *   catalogue allowlist (id / canonical assets/products image) plus schema
+ *   checks for title, type, category, price <= 10000 and integer stock
+ *   0..1000000. Invalid/junk/apparel/extreme rows are never returned or
+ *   written.
  *
  * ACTIONS
- *   GET  (no action)            -> bare JSON array of order rows (storefront contract)
- *   GET  ?action=orders         -> same bare array
- *   GET  ?action=products       -> { products: [...] } ([] when no Products tab)
- *   GET  ?action=health         -> { ok, configured, orders, products }
+ *   GET  ?action=products       -> { products: [...] } (public, allowlisted)
+ *   GET  (default) / ?action=orders / ?action=health -> apiKey required
  *   POST { action: "insertOrder", order }     -> public; flat fields also accepted
- *   POST { action: "signIn", email, password }-> { ok, session } (needs ADMIN_EMAIL/PASSWORD)
-  *   POST admin actions (need apiKey once ADMIN_API_KEY is set):
-  *        updateOrderStatus { orderId, status }
-  *        updateDeliveryDate { orderId, date } -> { ok, orderId, date }
-  *        deleteOrder       { orderId } -> { status: "success", deletedId, ok: true }
-  *        archiveOrder      { order }   -> marks the row delivered
-  *        addProduct / updateProduct / updateStock -> generic header-mapped writes
-   *        deleteProduct     { id } -> removes the row from the "Products"
-   *                            tab by Product ID (Recycle Bin permanent delete)
+ *   POST { action: "signIn", email, password }-> { ok, session: { role, email, token } }
+ *   POST admin actions (apiKey required in body/query):
+ *        updateOrderStatus { orderId, status }
+ *        updateOrderPaymentStatus { orderId, paymentStatus }
+ *        updateDeliveryDate { orderId, date } -> { ok, orderId, date }
+ *        deleteOrder       { orderId } -> { status: "success", deletedId, ok: true }
+ *        archiveOrder      { order }   -> marks the row delivered
+ *        addProduct / updateProduct / updateStock -> verified allowlist writes
+ *        deleteProduct     { id } -> removes the row from the "Products"
+ *                            tab by Product ID (Recycle Bin permanent delete)
   *
   * SYNC CONTRACT (production hardening)
   *   Reads should be fetched with cache: 'no-store' plus a cache-buster
@@ -75,13 +82,75 @@ var PRODUCT_HEADERS = [
   "Date Added",
 ];
 
+var VERIFIED_PRODUCTS_ = {
+  "1": { id: "1", title: "Aura Golden Stud", type: "earrings", category: "under-30", image: "assets/products/aura-golden-stud.jpg" },
+  "2": { id: "2", title: "Cartier Inspired Bracelet", type: "bracelets", category: "under-30", image: "assets/products/cartier-inspired-bracelet.jpg" },
+  "3": { id: "3", title: "Crystal Ash Hoops", type: "earrings", category: "under-30", image: "assets/products/crystal-ash-hoops.jpg" },
+  "4": { id: "4", title: "The Crystal Chain", type: "necklace", category: "under-30", image: "assets/products/crystal-chain.jpg" },
+  "5": { id: "5", title: "Crystal Cherry Hoops", type: "earrings", category: "under-30", image: "assets/products/crystal-cherry-hoops.jpg" },
+  "6": { id: "6", title: "Golden Nova Mini Hoops", type: "earrings", category: "under-30", image: "assets/products/golden-nova-mini-hoops.jpg" },
+  "7": { id: "7", title: "Golden Bamboo Drops", type: "earrings", category: "under-30", image: "assets/products/golden-bamboo-drops.jpg" },
+  "8": { id: "8", title: "Lavender Bloom", type: "ring", category: "under-30", image: "assets/products/lavender-bloom.jpg" },
+  "9": { id: "9", title: "Melted Metal Prism", type: "earrings", category: "under-30", image: "assets/products/melted-metal-prism.jpg" },
+  "10": { id: "10", title: "Pearl Petals Drops", type: "earrings", category: "under-50", image: "assets/products/pearl-petals-drops.jpg" },
+  "11": { id: "11", title: "Petal Stud", type: "earrings", category: "under-30", image: "assets/products/Petal-stud.jpg" },
+  "12": { id: "12", title: "Red Stone Hoops", type: "earrings", category: "under-30", image: "assets/products/red-stone-hoops.jpg" },
+  "13": { id: "13", title: "Retro Red Hoops", type: "earrings", category: "under-50", image: "assets/products/retro-red-hoops.jpg" },
+  "14": { id: "14", title: "Sapphire Retro Hoops", type: "earrings", category: "under-30", image: "assets/products/sapphire-retro-hoops.jpg" },
+  "15": { id: "15", title: "Screw Oval Bracelet", type: "bracelets", category: "under-50", image: "assets/products/Screw-oval bracelet.jpg" },
+  "16": { id: "16", title: "Seashell Toggle Chain", type: "necklace", category: "under-50", image: "assets/products/seashell-toggle-chain.jpg" },
+  "17": { id: "17", title: "Serene Heart Pendant", type: "necklace", category: "under-50", image: "assets/products/serene-heart-pendant.jpg" },
+  "18": { id: "18", title: "Silver Selen Bangles", type: "bracelets", category: "under-50", image: "assets/products/Silver-selen bangles.jpg" },
+  "19": { id: "19", title: "Silver Loop Studs", type: "earrings", category: "under-30", image: "assets/products/Silver-Loop-studs.jpg" },
+  "20": { id: "20", title: "The Eternal Love", type: "necklace", category: "under-50", image: "assets/products/the-eternal-love.jpg" },
+  "21": { id: "21", title: "The Fourth Stone Pendant", type: "necklace", category: "under-30", image: "assets/products/the-fourth-stone-pendant.jpg" },
+  "22": { id: "22", title: "The Sapphire Heart Pendant", type: "necklace", category: "under-30", image: "assets/products/the-sapphire-heart-pendant.jpg" },
+  "23": { id: "23", title: "Verdant Bloom", type: "ring", category: "under-30", image: "assets/products/verdant-bloom.jpg" },
+  "24": { id: "24", title: "Vintage Shine", type: "watch", category: "under-50", image: "assets/products/Vintage-shine.jpg" },
+  "25": { id: "25", title: "Winter Bloom", type: "rings", category: "under-30", image: "assets/products/winter-bloom.jpg" },
+  "26": { id: "26", title: "Zorei Zircon", type: "rings", category: "under-30", image: "assets/products/zorei-zircon.jpg" },
+  "27": { id: "27", title: "Melted Metal Chain (in Gold)", type: "necklace", category: "under-150", image: "assets/products/melted-metal-chain-gold.jpg" },
+  "28": { id: "28", title: "Melting Metal Chain (Silver)", type: "necklace", category: "under-150", image: "assets/products/melting-metal-chain-silver.jpg" },
+  "29": { id: "29", title: "Pearl Layered Pendant", type: "necklace", category: "under-100", image: "assets/products/pearl-layered-pendant.jpg" },
+  "30": { id: "30", title: "Golden Luna Mini Hoops", type: "earrings", category: "under-30", image: "assets/products/golden-luna-mini-hoops.jpg" },
+  "31": { id: "31", title: "Golden Hexa Mini Hoops", type: "earrings", category: "under-30", image: "assets/products/golden-hexa-mini-hoops.jpg" },
+  "32": { id: "32", title: "Golden Crystal Retro Hoops", type: "earrings", category: "under-30", image: "assets/products/golden-crystal-retro-hoops.jpg" },
+  "33": { id: "33", title: "Wine Drop Hoops", type: "earrings", category: "under-30", image: "assets/products/wine-drop-hoops.jpg" },
+  "34": { id: "34", title: "Rosé Mini Hoops", type: "earrings", category: "under-30", image: "assets/products/rose-mini-hoops.jpg" },
+  "35": { id: "35", title: "Luna Layered Ear Cuffs Set", type: "earrings", category: "under-30", image: "assets/products/Luna-layered-ear cuffs-set.jpg" },
+  "36": { id: "36", title: "Honey Dew Hoops", type: "earrings", category: "under-30", image: "assets/products/honey-dew-hoops.jpg" },
+  "37": { id: "37", title: "Half Hoop Drops", type: "earrings", category: "under-30", image: "assets/products/half-hoop-drops.jpg" },
+  "38": { id: "38", title: "Boho Chain Earring", type: "earrings", category: "under-50", image: "assets/products/boho-chain-earring.jpg" },
+  "39": { id: "39", title: "Chain Loop Earrings", type: "earrings", category: "under-30", image: "assets/products/chain-loop-earrings.jpg" },
+  "40": { id: "40", title: "Chunky Silver Hoops", type: "earrings", category: "under-50", image: "assets/products/chuncy-silver-hoops.jpg" },
+  "42": { id: "42", title: "Dual Tone Oval Drops", type: "earrings", category: "under-50", image: "assets/products/dual-tone-oval-drops-earrings.jpg" },
+  "43": { id: "43", title: "Garnet Glare Asymmetrical Drops", type: "earrings", category: "under-100", image: "assets/products/garnet-glare-asymmetrical-drops.jpg" },
+  "44": { id: "44", title: "Garnet Glare Drops", type: "earrings", category: "under-100", image: "assets/products/garnet-glare-drops.jpg" },
+  "45": { id: "45", title: "Garnet Glare Hollow Drops", type: "earrings", category: "under-100", image: "assets/products/garnet-glare-hollow-drops.jpg" },
+  "46": { id: "46", title: "Green Crescent Earrings", type: "earrings", category: "under-50", image: "assets/products/green-crescent-earrings.jpg" },
+  "48": { id: "48", title: "Rainbow Crystal Drops", type: "earrings", category: "under-100", image: "assets/products/rainbow-crystal-drops.jpg" },
+  "49": { id: "49", title: "Bianca Handcuff", type: "bracelets", category: "under-50", image: "assets/products/bianca-handcuff.jpg" },
+  "50": { id: "50", title: "Cleopatra Handcuff", type: "bracelets", category: "under-100", image: "assets/products/cleopatra-handcuff.jpg" },
+  "51": { id: "51", title: "Kelly Gold Handcuff", type: "bracelets", category: "under-50", image: "assets/products/kelly-gold-handcuff.jpg" },
+  "52": { id: "52", title: "Melted Gold Handcuff", type: "bracelets", category: "under-100", image: "assets/products/melted-gold-handcuff.jpg" },
+};
+
+var MAX_CATALOGUE_PRICE_ = 10000;
+var MAX_CATALOGUE_STOCK_ = 1000000;
+var VERIFIED_PRODUCT_ALIASES_ = [
+  { id: "35", image: "assets/products/luna-layered-ear-cuffs-set.jpg" }
+];
+
 /* ============================ HTTP entry points ========================= */
 
 function doGet(e) {
   try {
     var params = (e && e.parameter) || {};
     var action = params.action;
+    /* Only the product catalogue is public on GET. Orders (and the health
+       counts derived from them) require the runtime admin token. */
     if (action === "products") return out_({ products: readProducts_() });
+    if (!isAdmin_(params.apiKey)) return out_({ error: "Unauthorized" });
     if (action === "health") {
       return out_({
         ok: true,
@@ -90,8 +159,7 @@ function doGet(e) {
         products: countRows_(productsSheet_()),
       });
     }
-    /* Default and explicit "orders": the storefront order-list contract is a
-       bare JSON array of header-keyed rows. Kept byte-compatible on purpose. */
+    /* Explicit "orders" / default: bare JSON array of header-keyed rows. */
     return out_(readOrderRows_());
   } catch (err) {
     return out_({ error: String((err && err.message) || err) });
@@ -237,15 +305,15 @@ function prop_(name, fallback) {
   }
 }
 
-/* Open until the owner sets ADMIN_API_KEY (see header), then enforced.
-   Reads stay public either way — that is the storefront's design.
+/* Fail-closed: admin endpoints refuse until ADMIN_API_KEY is configured.
    The comparison walks the expected key's full length regardless of the
    input, so a crafted key cannot probe the secret byte-by-byte through
    response timing. */
 function isAdmin_(key) {
-  var expected = prop_("ADMIN_API_KEY", "");
-  if (!expected) return true;
-  var given = String(key || "");
+  var expected = String(prop_("ADMIN_API_KEY", "") || "");
+  if (!expected) return false;
+  var given = String(key === undefined || key === null ? "" : key);
+  if (!given) return false;
   var diff = expected.length ^ given.length;
   var length = Math.max(expected.length, given.length);
   for (var i = 0; i < length; i++) {
@@ -347,13 +415,27 @@ function columnIndex_(sheet, name) {
   return i === -1 ? -1 : i + 1;
 }
 
-/* First 1-based column matching any of the names, or -1. */
+/* First 1-based column matching any of the names, or -1. Falls back to a
+   case/punctuation-insensitive header match. */
 function columnByNames_(sheet, names) {
   for (var i = 0; i < names.length; i++) {
     var col = columnIndex_(sheet, names[i]);
     if (col !== -1) return col;
   }
+  var head = headers_(sheet);
+  var wanted = [];
+  for (var n = 0; n < names.length; n++) wanted.push(normalizeKey_(names[n]));
+  for (var c = 0; c < head.length; c++) {
+    if (wanted.indexOf(normalizeKey_(head[c])) !== -1) return c + 1;
+  }
   return -1;
+}
+
+/* Ensure a canonical extra column exists (case/punctuation-insensitive). */
+function ensureProductColumn_(sheet, name) {
+  if (!sheet) return;
+  if (columnByNames_(sheet, [name]) !== -1) return;
+  sheet.getRange(1, sheet.getLastColumn() + 1).setValue(name);
 }
 
 function countRows_(sheet) {
@@ -642,7 +724,7 @@ function archiveOrder_(order) {
    by product reads nor accepted by addProduct. The verified boutique carries
    jewellery only: earrings, rings, necklaces, bracelets, watches. */
 var SHEETS_JUNK_LEGACY_PATTERN =
-  /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|thobe|abaya|saree)\b/i;
+  /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|prayer(?:\s+dress(?:es)?)?|lace\s+cuff(?:\s+prayer)?|frocks?|kids?\s*(?:frock|dress(?:es)?|set|co[-\s]?ord|cap)?|girls?'?\s*(?:frock|dress(?:es)?|set|cap)?|wom[ae]n'?s?\s*(?:lace|dress(?:es)?|frock|set|cap)|thobe|abaya|saree|hijab|burqa|niqab|moja(?:\s*caps?)?|caps?|dress(?:es)?|apparel|clothing|garments?)\b/i;
 var SHEETS_JUNK_TITLE_PATTERN =
   /^[\s"'([{]*(test|testing|tester|test product|demo|demo product|dummy|dummy product|sample|sample product|example|example product|placeholder|untitled|new product|product name|product title|my product|default product|product|item|article|jewellery|jewelry|aaa+|asdf+|asdfgh|qwerty|tmp|temp|temporary)[\s\-–—_:.#,0-9)]*[\s"')\]}]*$/i;
 var SHEETS_JUNK_TITLE_KEYWORD_PATTERN =
@@ -658,10 +740,19 @@ var SHEETS_JUNK_BARE_TITLES = {
   "stud": true, "studs": true, "watch": true, "watches": true,
   "set": true, "dress": true
 };
-var SHEETS_JUNK_INITIALS_TITLES = { "mf": true, "al": true, "ob": true, "lp": true };
+var SHEETS_JUNK_INITIALS_TITLES = {
+  "gl": true, "cs": true, "tl": true, "ei": true, "wl": true,
+  "mf": true, "al": true, "ob": true, "lp": true
+};
 
 function sheetNormalizeTitle_(value) {
-  return String(value === null || value === undefined ? "" : value)
+  var text = String(value === null || value === undefined ? "" : value);
+  try {
+    if (typeof text.normalize === "function") {
+      text = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    }
+  } catch (err) {}
+  return text
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
     .trim();
@@ -715,16 +806,20 @@ function sheetsJunkReason_(row) {
   if (titleKey && SHEETS_JUNK_EXACT_TITLES[titleKey]) {
     return "known junk test entry: " + title;
   }
+  var compactTitleKey = titleKey.replace(/\s+/g, "");
+  if (compactTitleKey && SHEETS_JUNK_INITIALS_TITLES[compactTitleKey]) {
+    return "placeholder initials title: " + title;
+  }
   var description = String(
     pick_(row, ["Description", "description", "desc"], "")
   ).trim();
   if (
     titleKey &&
-    (SHEETS_JUNK_BARE_TITLES[titleKey] || SHEETS_JUNK_INITIALS_TITLES[titleKey]) &&
+    SHEETS_JUNK_BARE_TITLES[titleKey] &&
     !sheetRowHasImage_(row) &&
     !description
   ) {
-    return "bare category/initials title with no photo or description: " + title;
+    return "bare category title with no photo or description: " + title;
   }
   if (SHEETS_JUNK_TITLE_PATTERN.test(title)) return "generic seed title: " + title;
   if (SHEETS_JUNK_TITLE_KEYWORD_PATTERN.test(title)) {
@@ -733,15 +828,261 @@ function sheetsJunkReason_(row) {
   return "";
 }
 
-function isUsableProductRow_(row) {
-  if (!row || typeof row !== "object") return false;
-  if (sheetsJunkReason_(row)) return false;
-  if (!sheetProductTitle_(row)) return false;
-  var rawPrice = pick_(row, ["Price", "price", "Price (AED)"], "");
-  var price = Number(
-    String(rawPrice === null || rawPrice === undefined ? "" : rawPrice).replace(/[^0-9.-]/g, "")
+var VERIFIED_BY_ID_ = {};
+var VERIFIED_BY_IMAGE_ = {};
+
+function normalizeVerifiedLookupKey_(value) {
+  if (typeof value !== "string") return "";
+  var key = value.trim();
+  if (!key) return "";
+  key = key
+    .split(/[?#]/)[0]
+    .replace(/\\/g, "/")
+    .replace(/^(\.\/)+/, "")
+    .replace(/^\/+/, "");
+  return key.toLowerCase();
+}
+
+function registerVerifiedImageKey_(key, row) {
+  if (!key || !row) return;
+  VERIFIED_BY_IMAGE_[key] = row;
+  var leaf = key.split("/").pop();
+  if (leaf && !VERIFIED_BY_IMAGE_[leaf]) VERIFIED_BY_IMAGE_[leaf] = row;
+}
+
+(function initVerifiedCatalogue_() {
+  for (var id in VERIFIED_PRODUCTS_) {
+    if (!Object.prototype.hasOwnProperty.call(VERIFIED_PRODUCTS_, id)) continue;
+    var row = VERIFIED_PRODUCTS_[id];
+    VERIFIED_BY_ID_[String(row.id)] = row;
+    registerVerifiedImageKey_(normalizeVerifiedLookupKey_(row.image), row);
+  }
+  for (var i = 0; i < VERIFIED_PRODUCT_ALIASES_.length; i++) {
+    var alias = VERIFIED_PRODUCT_ALIASES_[i];
+    var target = VERIFIED_BY_ID_[String(alias.id)];
+    if (!target) continue;
+    registerVerifiedImageKey_(normalizeVerifiedLookupKey_(alias.image), target);
+  }
+})();
+
+function verifiedRowById_(id) {
+  if (id === null || id === undefined) return null;
+  var key = String(id).trim();
+  if (!key || !/^\d+$/.test(key)) return null;
+  return Object.prototype.hasOwnProperty.call(VERIFIED_BY_ID_, key)
+    ? VERIFIED_BY_ID_[key]
+    : null;
+}
+
+function verifiedRowByImage_(value) {
+  var key = normalizeVerifiedLookupKey_(value);
+  if (!key) return null;
+  return Object.prototype.hasOwnProperty.call(VERIFIED_BY_IMAGE_, key)
+    ? VERIFIED_BY_IMAGE_[key]
+    : null;
+}
+
+function canonicalVerifiedImage_(value) {
+  var row = verifiedRowByImage_(value);
+  return row ? row.image : "";
+}
+
+function collectProductImageCandidates_(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+  var candidates = [];
+  var add = function (value) {
+    if (typeof value !== "string") return;
+    var text = value.trim();
+    if (text) candidates.push(text);
+  };
+  var addGallery = function (value) {
+    if (Array.isArray(value)) {
+      for (var i = 0; i < value.length; i++) addGallery(value[i]);
+      return;
+    }
+    if (typeof value !== "string") return;
+    var parts = value.split(/\s*\|\s*/);
+    for (var j = 0; j < parts.length; j++) add(parts[j]);
+  };
+  var primaryNames = ["image", "img", "image_url", "Image", "Image URL", "imageUrl"];
+  for (var p = 0; p < primaryNames.length; p++) add(row[primaryNames[p]]);
+  var galleryNames = ["images", "Images", "gallery", "Gallery"];
+  for (var g = 0; g < galleryNames.length; g++) addGallery(row[galleryNames[g]]);
+  return candidates;
+}
+
+/* Resolve a product payload/row to the verified allowlist entry. An explicit
+   ID always wins and a non-allowlisted ID is rejected outright; only rows
+   with no ID fall back to their canonical image/gallery path. */
+function resolveVerifiedRow_(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  var idNames = ["id", "ID", "product_id", "Product ID", "ProductID", "productId"];
+  var hasId = false;
+  var rawId = "";
+  for (var i = 0; i < idNames.length; i++) {
+    var value = row[idNames[i]];
+    if (value !== undefined && value !== null && String(value).trim() !== "") {
+      hasId = true;
+      rawId = String(value).trim();
+      break;
+    }
+  }
+  if (hasId) {
+    if (!/^\d+$/.test(rawId)) return null;
+    return verifiedRowById_(rawId);
+  }
+  var candidates = collectProductImageCandidates_(row);
+  for (var c = 0; c < candidates.length; c++) {
+    var found = verifiedRowByImage_(candidates[c]);
+    if (found) return found;
+  }
+  return null;
+}
+
+function parseCataloguePrice_(value) {
+  if (value === null || value === undefined || value === "") return null;
+  var num = null;
+  if (typeof value === "number") {
+    num = isFinite(value) ? value : null;
+  } else if (typeof value === "string") {
+    var text = value.trim();
+    if (!text) return null;
+    text = text
+      .replace(/,/g, "")
+      .replace(/^(?:AED|DHS)\s*/i, "")
+      .replace(/\s*(?:AED|DHS)$/i, "")
+      .trim();
+    if (!/^\d+(?:\.\d+)?$/.test(text)) return null;
+    num = Number(text);
+  }
+  if (num === null || !isFinite(num) || num <= 0 || num > MAX_CATALOGUE_PRICE_) return null;
+  return Math.round(num * 100) / 100;
+}
+
+function parseCatalogueStock_(value) {
+  if (value === null || value === undefined || value === "") {
+    return { ok: true, value: null };
+  }
+  var num = null;
+  if (typeof value === "number") {
+    num = isFinite(value) ? value : NaN;
+  } else if (typeof value === "string") {
+    var text = value.trim();
+    if (!text) return { ok: true, value: null };
+    if (!/^\d+$/.test(text)) return { ok: false, value: null };
+    num = Number(text);
+  } else {
+    return { ok: false, value: null };
+  }
+  if (!isFinite(num) || Math.floor(num) !== num) return { ok: false, value: null };
+  if (num < 0 || num > MAX_CATALOGUE_STOCK_) return { ok: false, value: null };
+  return { ok: true, value: num };
+}
+
+/* Full server-side schema + allowlist gate for a Products row/payload.
+   Returns { ok: true, product } with canonical identity fields, or
+   { ok: false, error } with the rejection reason. */
+function validateProductRecord_(row, verified) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    return { ok: false, error: "malformed product record" };
+  }
+  if (!verified) {
+    return { ok: false, error: "product is not in the verified catalogue" };
+  }
+  var junkReason = sheetsJunkReason_(row);
+  if (junkReason) return { ok: false, error: junkReason };
+
+  var title = sheetProductTitle_(row);
+  if (!title) return { ok: false, error: "missing product title" };
+  if (sheetNormalizeTitle_(title) !== sheetNormalizeTitle_(verified.title)) {
+    return { ok: false, error: "title does not match verified product " + verified.id };
+  }
+
+  var rawType = pick_(row, ["type", "Type", "kind"], "");
+  var typeText = String(rawType === null || rawType === undefined ? "" : rawType).trim();
+  if (typeText && typeText.toLowerCase() !== String(verified.type).toLowerCase()) {
+    return { ok: false, error: "type not in verified catalogue for product " + verified.id };
+  }
+
+  var rawCategory = pick_(row, ["category", "Category", "filter"], "");
+  var categoryText = String(
+    rawCategory === null || rawCategory === undefined ? "" : rawCategory
+  ).trim();
+  if (categoryText) {
+    var categoryKey = categoryText.toLowerCase();
+    if (
+      categoryKey !== String(verified.category).toLowerCase() &&
+      categoryKey !== String(verified.type).toLowerCase()
+    ) {
+      return { ok: false, error: "category not in verified catalogue for product " + verified.id };
+    }
+  }
+
+  var imageCandidates = collectProductImageCandidates_(row);
+  for (var c = 0; c < imageCandidates.length; c++) {
+    var imageRow = verifiedRowByImage_(imageCandidates[c]);
+    if (!imageRow) {
+      return { ok: false, error: "unverified product image path: " + imageCandidates[c] };
+    }
+    if (String(imageRow.id) !== String(verified.id)) {
+      return { ok: false, error: "product image does not belong to verified product " + verified.id };
+    }
+  }
+
+  var price = parseCataloguePrice_(pick_(row, ["price", "Price", "Price (AED)"], ""));
+  if (price === null) {
+    return { ok: false, error: "invalid or extreme product price" };
+  }
+
+  var stockParsed = parseCatalogueStock_(
+    pick_(row, ["stock", "Stock", "stockCount", "Stock Count", "quantity", "Quantity"], "")
   );
-  return isFinite(price) && price > 0;
+  if (!stockParsed.ok) return { ok: false, error: "malformed stock value" };
+
+  var rawOut = pick_(
+    row,
+    ["outOfStock", "Out Of Stock", "Out of Stock", "OutOfStock", "out_of_stock"],
+    false
+  );
+  var outOfStock = false;
+  if (rawOut === true) {
+    outOfStock = true;
+  } else if (rawOut === false || rawOut === null || rawOut === undefined || rawOut === "") {
+    outOfStock = false;
+  } else {
+    var outKey = String(rawOut).trim().toLowerCase();
+    if (outKey === "true") outOfStock = true;
+    else if (outKey === "false") outOfStock = false;
+    else return { ok: false, error: "malformed out-of-stock flag" };
+  }
+
+  var description = safeSheetText_(pick_(row, ["description", "Description", "desc"], ""));
+  var badge = safeSheetText_(pick_(row, ["badge", "Badge", "tag"], ""));
+  var dateAdded = pick_(row, ["dateAdded", "Date Added", "date_added", "Added"], null);
+
+  return {
+    ok: true,
+    product: {
+      id: String(verified.id),
+      title: verified.title,
+      price: price,
+      category: verified.category,
+      type: verified.type,
+      image: verified.image,
+      images: [verified.image],
+      description: description,
+      badge: badge,
+      stock: stockParsed.value,
+      outOfStock: outOfStock,
+      dateAdded: dateAdded,
+    },
+  };
+}
+
+function isUsableProductRow_(row) {
+  var verified = resolveVerifiedRow_(row);
+  if (!verified) return false;
+  return validateProductRecord_(row, verified).ok;
 }
 
 function readProducts_() {
@@ -751,6 +1092,7 @@ function readProducts_() {
   if (!head.length) return [];
   var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
   var result = [];
+  var seen = {};
   for (var i = 0; i < data.length; i++) {
     var blank = true;
     for (var j = 0; j < data[i].length; j++) {
@@ -761,16 +1103,22 @@ function readProducts_() {
     }
     if (blank) continue;
     var row = rowObject_(head, data[i]);
-    if (isUsableProductRow_(row)) result.push(row);
+    var verified = resolveVerifiedRow_(row);
+    if (!verified) continue;
+    var checked = validateProductRecord_(row, verified);
+    if (!checked.ok) continue;
+    var idKey = String(checked.product.id);
+    if (seen[idKey]) continue;
+    seen[idKey] = true;
+    result.push(checked.product);
   }
   return result;
 }
 
 /* Maps any client payload (flat sheet row or full storefront product object)
-   onto the canonical Products-tab column names. Category carries the
-   storefront's shelving type (Earrings, Necklaces, Dresses…) — the field the
-   owner picks in the editor — with the price-bucket value kept only as a
-   fallback, so the tab reads like the boutique's own catalogue. */
+   onto the canonical Products-tab column names. Category/Type/title/image/
+   gallery are locked to the verified allowlist row; only operational fields
+   come from the validated payload. */
 /* Google Sheets caps a single cell at 50,000 characters. A Base64 photo is
    routinely larger, so writing it verbatim produces a TRUNCATED data URL —
    poison that renders as a broken image (and then the same shared fallback
@@ -787,32 +1135,78 @@ function safeSheetText_(value) {
   return text.length > SHEETS_TEXT_LIMIT ? "" : text;
 }
 
-function buildProductRow_(product) {
-  var type = pick_(product, ["type", "Type"], "");
-  var category = pick_(product, ["category", "Category"], "");
-  var images = pick_(product, ["images", "Images"], "");
-  if (images && typeof images === "object" && images.length !== undefined) {
-    images = Array.prototype.join.call(images, " | ");
+function safeSheetValue_(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (Object.prototype.toString.call(value) === "[object Date]") return value;
+  return safeSheetText_(value);
+}
+
+function canonicalValueForHeader_(product, header) {
+  var norm = normalizeKey_(header);
+  switch (norm) {
+    case "productid":
+    case "id":
+      return product.id;
+    case "title":
+    case "name":
+    case "productname":
+      return product.title;
+    case "price":
+    case "priceaed":
+      return product.price;
+    case "category":
+    case "filter":
+      return product.category;
+    case "type":
+    case "kind":
+      return product.type;
+    case "image":
+    case "img":
+    case "imageurl":
+      return product.image;
+    case "images":
+    case "gallery":
+      return product.images.join(" | ");
+    case "description":
+    case "desc":
+      return product.description;
+    case "badge":
+    case "tag":
+      return product.badge;
+    case "stock":
+    case "stockcount":
+    case "quantity":
+      return product.stock === null || product.stock === undefined ? "" : product.stock;
+    case "outofstock":
+      return product.outOfStock === true ? "TRUE" : "";
+    case "dateadded":
+    case "added":
+      return product.dateAdded || new Date().toISOString();
+    default:
+      return undefined;
   }
+}
+
+function buildProductRow_(product) {
+  var images =
+    Array.isArray(product.images) && product.images.length
+      ? product.images.join(" | ")
+      : product.image;
   return {
-    "Product ID": String(pick_(product, ["id", "ID", "product_id", "Product ID"], "")),
-    Title: pick_(product, ["title", "name", "Title", "Product Name"], ""),
-    Price: pick_(product, ["price", "Price"], ""),
-    Category: type !== "" && type !== undefined && type !== null ? type : category,
-    Image: safeSheetText_(pick_(product, ["image", "Image"], "")),
-    Description: safeSheetText_(pick_(product, ["description", "desc", "Description"], "")),
-    "Date Added": pick_(
-      product,
-      ["dateAdded", "date_added", "Date Added", "Added"],
-      new Date().toISOString()
-    ),
+    "Product ID": String(product.id),
+    Title: product.title,
+    Price: product.price,
+    Category: product.category,
+    Image: safeSheetText_(product.image),
+    Description: safeSheetText_(product.description),
+    "Date Added": product.dateAdded || new Date().toISOString(),
     /* Extras — appended as columns only when the product actually carries
        them, so the base schema above stays exactly as documented. */
-    Type: type,
-    Badge: pick_(product, ["badge", "Badge"], ""),
-    Stock: pick_(product, ["stock", "Stock"], ""),
-    "Out Of Stock":
-      pick_(product, ["outOfStock", "Out Of Stock"], false) === true ? "TRUE" : "",
+    Type: product.type,
+    Badge: safeSheetText_(product.badge || ""),
+    Stock: product.stock === null || product.stock === undefined ? "" : product.stock,
+    "Out Of Stock": product.outOfStock === true ? "TRUE" : "",
     Images: safeSheetText_(images),
   };
 }
@@ -831,24 +1225,19 @@ function findProductRow_(sheet, id) {
 
 function addProduct_(product) {
   return withLock_(function () {
-    product = product && typeof product === "object" ? product : {};
+    if (!product || typeof product !== "object" || Array.isArray(product)) {
+      throw new Error("addProduct rejected (malformed product record).");
+    }
+    var verified = resolveVerifiedRow_(product);
+    if (!verified) {
+      throw new Error("addProduct rejected (product is not in the verified catalogue).");
+    }
+    var checked = validateProductRecord_(product, verified);
+    if (!checked.ok) {
+      throw new Error("addProduct rejected (" + checked.error + ").");
+    }
     var sheet = ensureProductsSheet_();
-    var record = buildProductRow_(product);
-
-    /* Secure payload validation (mirrors the client's isUsable rule): a
-       product without a name or a real price must never reach the tab —
-       a junk row would surface in every storefront re-fetch forever. */
-    if (!String(record.Title || "").trim()) {
-      throw new Error("addProduct needs a product title.");
-    }
-    var price = Number(record.Price);
-    if (!isFinite(price) || price <= 0) {
-      throw new Error("addProduct needs a price above 0.");
-    }
-    var junkReason = sheetsJunkReason_(record);
-    if (junkReason) {
-      throw new Error("addProduct rejected (" + junkReason + ").");
-    }
+    var record = buildProductRow_(checked.product);
 
     /* Extra columns for non-empty extras, so a re-fetch from Sheets restores
        the full record (badge, stock, gallery, sold-out flag) instead of a
@@ -857,9 +1246,7 @@ function addProduct_(product) {
     for (var i = 0; i < extras.length; i++) {
       var value = record[extras[i]];
       if (value === undefined || value === null || value === "") continue;
-      if (columnByNames_(sheet, [extras[i]]) === -1) {
-        sheet.getRange(1, sheet.getLastColumn() + 1).setValue(extras[i]);
-      }
+      ensureProductColumn_(sheet, extras[i]);
     }
 
     var head = headers_(sheet);
@@ -902,43 +1289,83 @@ function deleteProduct_(id) {
   return withLock_(function () {
     var raw = String(id === undefined || id === null ? "" : id).trim();
     if (!raw) throw new Error("deleteProduct needs an id.");
+    var verified = verifiedRowById_(raw);
+    if (!verified) {
+      throw new Error("deleteProduct rejected: product is not in the verified catalogue.");
+    }
     var sheet = requireProducts_();
-    var row = findProductRow_(sheet, raw);
-    if (!row) throw new Error("No product with id " + raw);
+    var row = findProductRow_(sheet, verified.id);
+    if (!row) throw new Error("No product with id " + verified.id);
     sheet.deleteRow(row);
     SpreadsheetApp.flush();
-    return raw;
+    return verified.id;
   });
 }
 
 function updateProduct_(product) {
   return withLock_(function () {
-    product = product && typeof product === "object" ? product : {};
-    var id = pick_(product, ["id", "ID", "product_id", "Product ID"], "");
-    if (!id) throw new Error("updateProduct needs an id.");
-    var sheet = requireProducts_();
-    var row = findRowBy_(sheet, "ID", id) || findRowBy_(sheet, "id", id);
-    if (!row) {
-      var head = headers_(sheet);
-      for (var i = 0; i < head.length; i++) {
-        if (normalizeKey_(head[i]) === "productid") {
-          row = findRowBy_(sheet, head[i], id);
-          if (row) break;
-        }
-      }
+    if (!product || typeof product !== "object" || Array.isArray(product)) {
+      throw new Error("updateProduct rejected (malformed product record).");
     }
+    var verified = resolveVerifiedRow_(product);
+    if (!verified) {
+      throw new Error("updateProduct rejected: product is not in the verified catalogue.");
+    }
+    var id = String(verified.id);
+    var sheet = requireProducts_();
+    var row = findProductRow_(sheet, id);
     if (!row) throw new Error("No product with id " + id);
+    /* Ensure any extra column supplied by the payload exists before composing
+       the post-update row, so stock/badge/type/gallery updates and their
+       schema validation are never silently dropped on a fresh tab. */
+    var payloadExtras = {
+      type: "Type",
+      kind: "Type",
+      badge: "Badge",
+      tag: "Badge",
+      stock: "Stock",
+      stockcount: "Stock",
+      quantity: "Stock",
+      outofstock: "Out Of Stock",
+      images: "Images",
+      gallery: "Images",
+    };
+    for (var eKey in product) {
+      if (!Object.prototype.hasOwnProperty.call(product, eKey)) continue;
+      var extraColumn = payloadExtras[normalizeKey_(eKey)];
+      if (extraColumn) ensureProductColumn_(sheet, extraColumn);
+    }
     var writeHead = headers_(sheet);
-    for (var key in product) {
-      for (var c = 0; c < writeHead.length; c++) {
-        if (normalizeKey_(writeHead[c]) === normalizeKey_(key)) {
-          /* Cell-limit guard: an oversized value (a Base64 photo) must be
-             dropped, never truncated mid-stream into broken-image poison. */
-          sheet.getRange(row, c + 1).setValue(safeSheetText_(product[key]));
+    /* Compose the row's post-update state against the verified allowlist and
+       run the same schema/purity gate as addProduct/readProducts so an update
+       can never write an off-catalogue/apparel/placeholder/extreme/malformed
+       row or clobber canonical identity fields. */
+    var currentValues = sheet.getRange(row, 1, 1, writeHead.length).getValues()[0];
+    var proposed = rowObject_(writeHead, currentValues);
+    for (var pKey in product) {
+      if (!Object.prototype.hasOwnProperty.call(product, pKey)) continue;
+      var pNorm = normalizeKey_(pKey);
+      if (pNorm === "productid" || pNorm === "id") continue;
+      for (var pCol = 0; pCol < writeHead.length; pCol++) {
+        if (normalizeKey_(writeHead[pCol]) === pNorm) {
+          proposed[writeHead[pCol]] = product[pKey];
           break;
         }
       }
     }
+    var checked = validateProductRecord_(proposed, verified);
+    if (!checked.ok) {
+      throw new Error("updateProduct rejected (" + checked.error + ").");
+    }
+    var canonical = checked.product;
+    for (var c = 0; c < writeHead.length; c++) {
+      var nextValue = canonicalValueForHeader_(canonical, writeHead[c]);
+      if (nextValue === undefined) nextValue = proposed[writeHead[c]];
+      /* Cell-limit guard: an oversized value (a Base64 photo) must be dropped,
+         never truncated mid-stream into broken-image poison. */
+      sheet.getRange(row, c + 1).setValue(safeSheetValue_(nextValue));
+    }
+    SpreadsheetApp.flush();
     var values = sheet.getRange(row, 1, 1, writeHead.length).getValues()[0];
     return rowObject_(writeHead, values);
   });
@@ -947,42 +1374,68 @@ function updateProduct_(product) {
 function updateStock_(id, stock) {
   return withLock_(function () {
     if (id === undefined || id === null || id === "") throw new Error("updateStock needs an id.");
+    var verified = verifiedRowById_(id);
+    if (!verified) {
+      throw new Error("updateStock rejected: product is not in the verified catalogue.");
+    }
+    var parsed = parseCatalogueStock_(stock);
+    if (!parsed.ok || parsed.value === null) {
+      throw new Error("Stock must be an integer between 0 and 1000000.");
+    }
     var sheet = requireProducts_();
-    var row =
-      findRowBy_(sheet, "ID", id) ||
-      findRowBy_(sheet, "id", id) ||
-      (function () {
-        var head = headers_(sheet);
-        for (var i = 0; i < head.length; i++) {
-          if (normalizeKey_(head[i]) === "productid") return findRowBy_(sheet, head[i], id);
-        }
-        return null;
-      })();
-    if (!row) throw new Error("No product with id " + id);
-    var next = Number(stock);
-    if (!isFinite(next)) throw new Error("Stock must be a number.");
-    if (!setCellByNames_(sheet, row, ["Stock", "stock", "quantity", "Quantity", "Qty", "inventory", "Inventory"], next)) {
+    var row = findProductRow_(sheet, verified.id);
+    if (!row) throw new Error("No product with id " + verified.id);
+    if (columnByNames_(sheet, ["Stock", "Stock Count", "quantity", "Qty", "inventory"]) === -1) {
+      ensureProductColumn_(sheet, "Stock");
+    }
+    if (
+      !setCellByNames_(
+        sheet,
+        row,
+        [
+          "Stock",
+          "stock",
+          "Stock Count",
+          "stockCount",
+          "quantity",
+          "Quantity",
+          "Qty",
+          "inventory",
+          "Inventory",
+        ],
+        parsed.value
+      )
+    ) {
       throw new Error("No stock column on the Products sheet.");
     }
-    return { id: id, stock: next };
+    return { id: verified.id, stock: parsed.value };
   });
 }
 
 /* ============================ auth ====================================== */
 
 function signIn_(email, password) {
-  var expectedEmail = prop_("ADMIN_EMAIL", "");
-  var expectedPassword = prop_("ADMIN_PASSWORD", "");
-  if (!expectedEmail || !expectedPassword) {
-    throw new Error("Admin sign-in is not configured (ADMIN_EMAIL / ADMIN_PASSWORD).");
+  var expectedEmail = String(prop_("ADMIN_EMAIL", "") || "");
+  var expectedPassword = String(prop_("ADMIN_PASSWORD", "") || "");
+  var runtimeToken = String(prop_("ADMIN_API_KEY", "") || "");
+  if (!expectedEmail || !expectedPassword || !runtimeToken) {
+    throw new Error(
+      "Admin sign-in is not configured (ADMIN_EMAIL / ADMIN_PASSWORD / ADMIN_API_KEY)."
+    );
   }
   var emailOk =
-    String(email || "")
+    String(email === undefined || email === null ? "" : email)
       .trim()
       .toLowerCase() === expectedEmail.trim().toLowerCase();
-  var passwordOk = String(password || "") === expectedPassword;
+  var givenPassword = String(password === undefined || password === null ? "" : password);
+  var diff = expectedPassword.length ^ givenPassword.length;
+  var length = Math.max(expectedPassword.length, givenPassword.length);
+  for (var i = 0; i < length; i++) {
+    diff |= (expectedPassword.charCodeAt(i) || 0) ^ (givenPassword.charCodeAt(i) || 0);
+  }
+  var passwordOk = diff === 0;
   if (!emailOk || !passwordOk) throw new Error("Invalid admin credentials.");
-  return { role: "admin", email: expectedEmail };
+  return { role: "admin", email: expectedEmail, token: runtimeToken };
 }
 
 /* Convenience entry point for a quick manual check from the Apps Script editor. */

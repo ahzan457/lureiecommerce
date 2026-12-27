@@ -310,48 +310,20 @@
       /* Session flag consumed by admin-dashboard.html for its access guard. */
       const ADMIN_SESSION_KEY = "adminLoggedIn";
 
-      /* ------------------------------------------------------------------
-       * OFFLINE FALLBACK — dev mode only.
-       *
-       * This is a client-side check, so it is NOT a security control: the
-       * password below is readable by anyone who views source. It exists
-       * only so the dashboard can be opened before Supabase is set up.
-       *
-       * It is deliberately unreachable the moment Supabase is configured —
-       * see the guard in the submit handler. Do not "fix" that by making
-       * the fallback run alongside a configured backend, or the plaintext
-       * password below becomes a live way into real customer orders.
-       *
-       * The stored value is a SHA-256 hash, not the password itself, so
-       * this file never contains the plaintext secret.
-       * ------------------------------------------------------------------ */
-      const LOCAL_FALLBACK_EMAIL = "lureiaccessories.s925@gmail.com";
-      const LOCAL_FALLBACK_PASSWORD_SHA256 =
-        "e4a7f9f746fb6fd25121dd0443daf80742d5d8e96b87ae0bd54d6ee601d4c92f";
-
-      const sha256Hex = async (text) => {
-        if (!window.crypto || !window.crypto.subtle) return null;
-        const bytes = new TextEncoder().encode(text);
-        const digest = await window.crypto.subtle.digest("SHA-256", bytes);
-        return Array.from(new Uint8Array(digest))
-          .map((b) => b.toString(16).padStart(2, "0"))
-          .join("");
-      };
-
-      /* Constant-time-ish comparison, so a wrong password cannot be
-         discovered one character at a time from timing. */
-      const safeEqual = (a, b) => {
-        if (typeof a !== "string" || typeof b !== "string" || a.length !== b.length) return false;
-        let diff = 0;
-        for (let i = 0; i < a.length; i += 1) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-        return diff === 0;
-      };
-
-      const verifyLocalFallback = async (email, password) => {
-        if (email !== LOCAL_FALLBACK_EMAIL) return false;
-        const digest = await sha256Hex(password);
-        if (!digest) return false;
-        return safeEqual(digest, LOCAL_FALLBACK_PASSWORD_SHA256);
+      const clearAdminState = () => {
+        try {
+          if (backend && typeof backend.clearSession === "function") {
+            backend.clearSession();
+          }
+        } catch {}
+        try {
+          sessionStorage.removeItem(ADMIN_SESSION_KEY);
+          sessionStorage.removeItem("lurei_gas_admin_session");
+          sessionStorage.removeItem("lurei_admin_token");
+        } catch {}
+        try {
+          localStorage.removeItem("isAdminLoggedIn");
+        } catch {}
       };
 
       const form = document.getElementById("admin-login-form");
@@ -384,12 +356,9 @@
       };
 
       /* Opening the login screen always starts from a blank slate: any stale
-         admin session flag is dropped and both fields are emptied. */
+         admin token/session is dropped and both fields are emptied. */
       const resetLoginForm = () => {
-        try {
-          sessionStorage.removeItem(ADMIN_SESSION_KEY);
-        } catch {}
-
+        clearAdminState();
         form.reset();
         blankFields();
         setStatus("");
@@ -413,11 +382,15 @@
       form.addEventListener("submit", (event) => {
         event.preventDefault();
 
-        const email = emailInput.value.trim().toLowerCase();
+        const email = emailInput.value.trim();
         const password = passwordInput.value;
 
         if (!email || !password) {
           setStatus("Invalid Admin Credentials!");
+          return;
+        }
+        if (!backendReady) {
+          setStatus("Admin backend is not configured.");
           return;
         }
 
@@ -425,23 +398,22 @@
         submitBtn.textContent = "AUTHENTICATING...";
         setStatus("Verifying credentials...", true);
 
-        /* Single path, chosen once. When Supabase is configured the fallback
-           is never consulted, so the hashed dev credential cannot be used to
-           reach real orders. */
-        const attempt = backendReady
-          ? backend.signIn(email, password)
-          : verifyLocalFallback(email, password).then((ok) => {
-              if (!ok) throw new Error("Invalid Admin Credentials!");
-            });
-
-        attempt
-          .then(() => {
+        clearAdminState();
+        backend
+          .signIn(email, password)
+          .then((result) => {
+            const token =
+              (result && result.token) ||
+              (result && result.session && result.session.token) ||
+              (typeof backend.getToken === "function" ? backend.getToken() : "");
+            if (!token) {
+              throw new Error("Admin sign-in did not return a server token.");
+            }
             try {
               sessionStorage.setItem(ADMIN_SESSION_KEY, "true");
               /* Persistent admin-preview flag, matching the Admin Access tab in
-                 index.html: it is the only flag a freshly opened "View Store"
-                 tab can read, so the storefront renders the "A" account icon
-                 with its BACK TO DASHBOARD route instead of a shopper menu. */
+                 index.html: it is only raised after a server-validated sign-in
+                 returned a runtime token. */
               localStorage.setItem("isAdminLoggedIn", "true");
             } catch {
               /* Private-mode storage failures still allow this tab to continue. */
@@ -452,6 +424,7 @@
             }, 550);
           })
           .catch((error) => {
+            clearAdminState();
             submitBtn.disabled = false;
             submitBtn.textContent = "Sign In";
             setStatus((error && error.message) || "Invalid Admin Credentials!");

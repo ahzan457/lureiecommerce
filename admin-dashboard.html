@@ -1524,7 +1524,7 @@
       <div class="sidebar__foot">
         <dl class="sidebar__meta">
           <dt>Signed in as</dt>
-          <dd id="admin-identity">lureiaccessories.s925@gmail.com</dd>
+          <dd id="admin-identity">Administrator</dd>
         </dl>
         <button class="logout-btn" type="button" id="admin-logout">Sign Out</button>
       </div>
@@ -2012,68 +2012,55 @@
       "use strict";
 
       /* ---------------- Access guard ----------------
-         Two modes:
-
-         Backend configured â€” the real gate. Every admin action in Code.gs
-         re-checks ADMIN_API_KEY server-side, so clearing sessionStorage
-         only hides the page; it cannot read or write a Sheet.
-
-         Backend not configured â€” dev mode. The sessionStorage flag is then
-         the only check available, which is why the login page refuses to
-         consult its fallback credential while the backend is live. */
+         The dashboard shell opens only for a server-validated admin session:
+         both the runtime token returned by the backend signIn and the per-tab
+         session flag must be present. A hand-edited localStorage preview flag
+         (or the old dev-mode client flag) is never sufficient. Every admin
+         read/write is independently re-checked by Code.gs against ADMIN_API_KEY
+         in Script Properties. */
       const backend = window.LureiBackend || null;
       const backendReady = !!(backend && typeof backend.fetchOrders === "function" && backend.isConfigured());
       const ADMIN_SESSION_KEY = "adminLoggedIn";
-
-      /* Admin session detection. Two flags are honoured, and either one is
-         enough:
-
-         1. sessionStorage "adminLoggedIn" â€” set on the tab where the admin
-            signed in. Per-tab, so it dies with that tab.
-         2. localStorage "isAdminLoggedIn" â€” the storefront preview state set
-            by the Admin Access tab in index.html. This is the one that makes
-            BACK TO DASHBOARD work: that button is on index.html, and VIEW
-            STORE opens the storefront in a NEW tab, so sessionStorage is
-            empty by the time a tab navigates here. Only the localStorage flag
-            survives that hand-off.
-
-         Both are client-side and therefore not a security control â€” this gate
-         only decides whether to render the dashboard shell. Every real read
-         and write still re-checks ADMIN_API_KEY server-side (see Code.gs), so
-         a hand-edited flag can reveal the layout but cannot touch a Sheet. */
       const ADMIN_PREVIEW_KEY = "isAdminLoggedIn";
 
-      const hasAdminSession = () => {
+      /* The dashboard shell requires a server-validated admin session: both
+         the runtime token returned by signIn and the per-tab admin flag must
+         be present. A hand-edited localStorage preview flag alone can never
+         open the dashboard; every real read/write is re-checked by Code.gs. */
+      const hasValidAdminSession = () => {
         try {
-          if (sessionStorage.getItem(ADMIN_SESSION_KEY) === "true") return true;
-        } catch {}
-        try {
-          return localStorage.getItem(ADMIN_PREVIEW_KEY) === "true";
+          if (
+            !backend ||
+            typeof backend.getSession !== "function" ||
+            typeof backend.getToken !== "function"
+          ) {
+            return false;
+          }
+          const token = backend.getToken();
+          return !!token && !!backend.getSession();
         } catch {
           return false;
         }
       };
 
-      if (backendReady) {
-        /* A live backend session admits the dashboard on its own. The local
-           flag is honoured as well, so the storefront hand-off is not bounced
-           back to the login page for a session the admin demonstrably holds. */
-        if (!backend.getSession() && !hasAdminSession()) {
-          window.location.replace("index.html");
-          return;
-        }
-      } else if (!hasAdminSession()) {
-        window.location.replace("index.html");
+      if (!hasValidAdminSession()) {
+        try { localStorage.removeItem(ADMIN_PREVIEW_KEY); } catch {}
+        window.location.replace("admin-login.html");
         return;
       }
 
-      /* The guard above has admitted an admin, so raise the persistent preview
-         flag too. Reaching the dashboard via admin-login.html only sets the
-         per-tab sessionStorage key; without this mirror the "View Store" tab
-         opened below would render as a plain shopper with no "A" account icon
-         and no way back to the dashboard. localStorage is the one flag every
-         tab (and the storefront) can read. */
+      /* Validated session admitted: mirror the persistent preview flag so the
+         "View Store" tab opens with the administrator badge and return route. */
       try { localStorage.setItem(ADMIN_PREVIEW_KEY, "true"); } catch {}
+      try {
+        const identityEl = document.getElementById("admin-identity");
+        const session = backend && typeof backend.getSession === "function"
+          ? backend.getSession()
+          : null;
+        if (identityEl) {
+          identityEl.textContent = (session && session.email) || "Administrator";
+        }
+      } catch {}
 
       /* ---------------- Storage layer (real orders only) ---------------- */
       const ORDERS_STORAGE_KEY = "lurei_orders";
@@ -3288,7 +3275,10 @@
          the call site; this helper stays a single attempt so retries compose
          in exactly one place. */
       const syncOrderStatusToSheets = (orderId, status) => {
-        const payload = { action: "updateOrderStatus", orderId, status };
+        const token =
+          backend && typeof backend.getToken === "function" ? backend.getToken() : "";
+        if (!token) return Promise.reject(new Error("Admin sign-in required."));
+        const payload = { action: "updateOrderStatus", orderId, status, apiKey: token };
         if (backendReady && backend) {
           if (typeof backend.updateOrderStatus === "function") {
             return withSyncRetry(() => backend.updateOrderStatus(orderId, status));
@@ -3352,7 +3342,15 @@
          toggle still persists if only one of the two is available. Transient
          lock/HTML errors retry once via withSyncRetry. */
       const syncOrderPaymentStatusToSheets = (orderId, paymentStatus) => {
-        const payload = { action: "updateOrderPaymentStatus", orderId, paymentStatus };
+        const token =
+          backend && typeof backend.getToken === "function" ? backend.getToken() : "";
+        if (!token) return Promise.reject(new Error("Admin sign-in required."));
+        const payload = {
+          action: "updateOrderPaymentStatus",
+          orderId,
+          paymentStatus,
+          apiKey: token,
+        };
         if (backendReady && backend) {
           if (typeof backend.updateOrderPaymentStatus === "function") {
             return withSyncRetry(() => backend.updateOrderPaymentStatus(orderId, paymentStatus));
@@ -5975,10 +5973,9 @@ const exportCSV = () => {
         try {
           sessionStorage.clear();
         } catch {}
-        /* The storefront preview flag also has to go: hasAdminSession() honours
-           it, so leaving it behind would let this browser walk straight back
-           into the dashboard after signing out. The placeholder profile goes
-           with it so index.html shows the normal customer view. */
+        /* The storefront preview flag also has to go: it is cleared on every
+           sign-out so a stale admin UI cannot survive. The placeholder profile
+           goes with it so index.html shows the normal customer view. */
         try {
           localStorage.removeItem("isAdminLoggedIn");
           localStorage.removeItem("lurei_user");

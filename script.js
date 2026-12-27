@@ -23,16 +23,32 @@
   /* Deployed Google Apps Script Web App (Deploy > New deployment > Web app,
      Execute as: Me, Who has access: Anyone).
      Keep the trailing /exec - the /dev URL only works while you are editing. */
-  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxglfbxI7NZw6Q1E5vc1_XFnA9EvMHwUt6GD0e_SH80aRcZGggpWIwnv0v3_VEZqyXU/exec";
+  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzZ96UBRiEiSpq_geldn4hoiQbo08mpX3MyLxlnpFlqreuIib4gz5XVBW2yqi6TuX40/exec";
 
-  /* Shared secret for admin-only Sheet writes (add/update product, update stock,
-     change or delete an order). Must match the ADMIN_API_KEY Script Property in
-     Code.gs. Leave both blank to run read-only on the fallback catalogue. */
-  const ADMIN_API_KEY = "";
+  /* Admin credentials are never bundled in client code. The operator signs in
+     through the Apps Script "signIn" action, which returns the server-held
+     ADMIN_API_KEY token; it is kept only for this tab in sessionStorage. */
+  const ADMIN_TOKEN_STORAGE_KEY = "lurei_admin_token";
+
+  const readAdminToken = () => {
+    try {
+      return String(sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY) || "").trim();
+    } catch {
+      return "";
+    }
+  };
+
+  const writeAdminToken = (token) => {
+    try {
+      const value = String(token || "").trim();
+      if (value) sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, value);
+      else sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    } catch {}
+    return !!value;
+  };
 
   const CONFIG = {
     APPS_SCRIPT_URL,
-    ADMIN_API_KEY,
     REQUEST_TIMEOUT_MS: 8000,
     PAGE_SIZE: 4,
     CURRENCY_RATE: 26.08, // 1 AED = 26.08 INR
@@ -159,6 +175,156 @@
     {"id":52,"title":"Melted Gold Handcuff","price":65,"category":"under-100","type":"bracelets","image":"assets/products/melted-gold-handcuff.jpg","images":["assets/products/melted-gold-handcuff.jpg"],"description":"Artistic melted gold handcuff bracelet in a fluid luxury form.","badge":"","stock":null,"outOfStock":false},
   ];
 
+  /* Source-of-truth catalogue manifest. Every physical file under
+     assets/products is mapped here to the verified catalogue row that owns
+     it (title, price, category, type, description and relative image path).
+     The lowercase luna-layered-ear-cuffs-set.jpg is a byte-identical alias
+     of the id-35 "Luna Layered Ear Cuffs Set" asset, so it inherits the same
+     metadata instead of creating a duplicate storefront product. */
+  const CATALOG_SOURCE_ALIASES = [
+    {
+      "file": "assets/products/luna-layered-ear-cuffs-set.jpg",
+      "aliasOf": "assets/products/Luna-layered-ear cuffs-set.jpg",
+    },
+  ];
+  const CATALOG_SOURCE_MANIFEST = (function () {
+    var rows = DEFAULT_VERIFIED_VAULT.map(function (product) {
+      return {
+        file: product.image,
+        id: product.id,
+        title: product.title,
+        price: product.price,
+        category: product.category,
+        type: product.type,
+        description: product.description,
+      };
+    });
+    var byFile = {};
+    rows.forEach(function (row) { byFile[row.file] = row; });
+    CATALOG_SOURCE_ALIASES.forEach(function (alias) {
+      var target = byFile[alias.aliasOf];
+      if (!target) return;
+      rows.push({
+        file: alias.file,
+        id: target.id,
+        title: target.title,
+        price: target.price,
+        category: target.category,
+        type: target.type,
+        description: target.description,
+        aliasOf: alias.aliasOf,
+        alias: true,
+      });
+    });
+    return rows;
+  })();
+
+  /* ------------------------------------------------------------------ *
+   * 1a-ii. Verified catalogue allowlist (the ONLY 50 products)
+   *
+   * Every storefront/read/write path resolves products against this frozen
+   * map keyed by the verified Product ID or its canonical assets/products/
+   * image. Any row without a verified id or verified photo path is rejected
+   * before it can reach storage, the DOM, Sheets writes or cart/wishlist.
+   * ------------------------------------------------------------------ */
+  const MAX_CATALOGUE_PRICE = 10000;
+  const MAX_CATALOGUE_STOCK = 1000000;
+
+  const normalizeVerifiedLookupKey = function (value) {
+    if (typeof value !== "string") return "";
+    var key = value.trim();
+    if (!key) return "";
+    key = key.split(/[?#]/)[0].replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+    return key.toLowerCase();
+  };
+
+  const VERIFIED_BY_ID = {};
+  const VERIFIED_BY_IMAGE = {};
+
+  const registerVerifiedImageKey = function (key, row) {
+    if (!key || !row) return;
+    VERIFIED_BY_IMAGE[key] = row;
+    var leaf = key.split("/").pop();
+    if (leaf && !VERIFIED_BY_IMAGE[leaf]) VERIFIED_BY_IMAGE[leaf] = row;
+  };
+
+  DEFAULT_VERIFIED_VAULT.forEach(function (row) {
+    var canonical = {
+      id: row.id,
+      title: row.title,
+      price: row.price,
+      category: row.category,
+      type: row.type,
+      image: row.image,
+      images: [row.image],
+      description: row.description,
+    };
+    VERIFIED_BY_ID[String(row.id)] = canonical;
+    registerVerifiedImageKey(normalizeVerifiedLookupKey(row.image), canonical);
+  });
+
+  CATALOG_SOURCE_MANIFEST.forEach(function (entry) {
+    if (!entry || !entry.alias) return;
+    var target = VERIFIED_BY_ID[String(entry.id)];
+    if (!target) return;
+    registerVerifiedImageKey(normalizeVerifiedLookupKey(entry.file), target);
+  });
+
+  const isAllowlistedProductId = function (id) {
+    if (id === null || id === undefined) return false;
+    var key = String(id).trim();
+    if (!key) return false;
+    return Object.prototype.hasOwnProperty.call(VERIFIED_BY_ID, key);
+  };
+
+  const verifiedRowById = function (id) {
+    if (!isAllowlistedProductId(id)) return null;
+    return VERIFIED_BY_ID[String(id).trim()] || null;
+  };
+
+  const canonicalVerifiedImage = function (value) {
+    var key = normalizeVerifiedLookupKey(value);
+    if (!key) return "";
+    var row = VERIFIED_BY_IMAGE[key] || null;
+    return row ? row.image : "";
+  };
+
+  const resolveVerifiedProductRow = function (raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    var hasId = raw.id !== undefined && raw.id !== null && String(raw.id).trim() !== "";
+    if (hasId) {
+      var idKey = String(raw.id).trim();
+      if (!/^\d+$/.test(idKey)) return null;
+      return VERIFIED_BY_ID[idKey] || null;
+    }
+    var candidates = [];
+    var addCandidate = function (value) {
+      if (typeof value === "string" && value.trim()) candidates.push(value);
+    };
+    var addGallery = function (value) {
+      if (Array.isArray(value)) {
+        value.forEach(addGallery);
+        return;
+      }
+      if (typeof value !== "string") return;
+      value.split(/\s*\|\s*/).forEach(addCandidate);
+    };
+    addCandidate(raw.image);
+    addCandidate(raw.img);
+    addCandidate(raw.image_url);
+    addCandidate(raw.Image);
+    addCandidate(raw["Image URL"]);
+    addGallery(raw.images);
+    addGallery(raw.Images);
+    addGallery(raw.gallery);
+    addGallery(raw.Gallery);
+    for (var i = 0; i < candidates.length; i++) {
+      var row = VERIFIED_BY_IMAGE[normalizeVerifiedLookupKey(candidates[i])];
+      if (row) return row;
+    }
+    return null;
+  };
+
   /* ------------------------------------------------------------------ *
    * 1b. Google Apps Script backend client
    *
@@ -176,9 +342,12 @@
     const url = new URL(base, window.location.href);
     url.searchParams.set("action", action);
     /* Orders carry names, emails, phones and addresses, so those reads are
-       keyed too - a bare GET would publish the customer list to anyone. */
-    if (withKey && CONFIG.ADMIN_API_KEY) {
-      url.searchParams.set("apiKey", CONFIG.ADMIN_API_KEY);
+       keyed too - a bare GET would publish the customer list to anyone.
+       The key is the runtime token from the verified signIn response; it is
+       never hardcoded and is only attached when the caller opts in. */
+    if (withKey) {
+      const token = readAdminToken();
+      if (token) url.searchParams.set("apiKey", token);
     }
     return url.toString();
   };
@@ -200,6 +369,11 @@
   };
 
   const gasRequest = async (action, body, withKey) => {
+    /* Admin actions fail fast unless this tab holds a server-issued token. */
+    const runtimeToken = withKey ? readAdminToken() : "";
+    if (withKey && !runtimeToken) {
+      throw new Error("Admin sign-in required.");
+    }
     /* Zero-glitch sync: every request carries cache:'no-store' plus a
        ?_t=Date.now() buster (appended in gasEndpoint callers and here as a
        fallback), and transient Apps Script failures (script lock, quota HTML
@@ -246,7 +420,9 @@
                  script parses postData.contents as JSON regardless of the
                  content type, so nothing server-side changes. */
               headers: { "Content-Type": "text/plain", Accept: "application/json" },
-              body: JSON.stringify(Object.assign({ apiKey: CONFIG.ADMIN_API_KEY }, body)),
+              body: JSON.stringify(
+                withKey ? Object.assign({ apiKey: runtimeToken }, body) : body
+              ),
             })
           : await fetch(endpoint, {
               method: "GET",
@@ -292,14 +468,15 @@
   const gasBackend = {
     isConfigured: () => gasConfigured(),
 
-    /* A shared-key backend has no server session, so the flag admin-login.html
-       writes is the authority for "is this an admin" - the same shape the
-       Supabase session check had. Both admin pages hardcode "adminLoggedIn",
-       so that stays the single source of truth and must hold the literal
-       string "true" (the dashboard guard compares with ===). */
+    /* A backend session requires BOTH the per-tab admin flag and the runtime
+       token issued by the server-validated signIn action. Clearing the flag
+       alone cannot keep using a stale token, and clearing the token locks
+       every admin endpoint immediately. */
     getSession: () => {
       if (!gasConfigured()) return null;
       try {
+        const token = readAdminToken();
+        if (!token) return null;
         const flag = sessionStorage.getItem(ADMIN_SESSION_KEY);
         if (flag !== "true") return null;
         try {
@@ -311,23 +488,38 @@
         return null;
       }
     },
+    getToken: () => readAdminToken(),
     clearSession: () => {
       try {
         sessionStorage.removeItem(ADMIN_SESSION_KEY);
         sessionStorage.removeItem(SESSION_DETAIL_KEY);
+        sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
       } catch {}
+      writeAdminToken("");
     },
 
-    /* Verifies the operator against the ADMIN_EMAIL / ADMIN_PASSWORD Script
-       Properties in Code.gs. On success it raises the same "adminLoggedIn"
-       flag the dashboard already guards on. */
+    /* Public signIn call: verifies ADMIN_EMAIL/ADMIN_PASSWORD server-side and
+       requires the server to return its runtime ADMIN_API_KEY token. Only
+       after a token arrives do we raise the admin flag + session detail. */
     signIn: async (email, password) => {
-      const data = await gasRequest("signIn", { email, password }, true);
+      if (!gasConfigured()) throw new Error("APPS_SCRIPT_URL not configured.");
+      const data = await gasRequest("signIn", { email, password });
+      const session = data && data.session ? data.session : data;
+      const token =
+        session && typeof session.token === "string" ? session.token.trim() : "";
+      if (!token) {
+        throw new Error("Admin sign-in did not return a server token.");
+      }
+      const detail = {
+        role: (session && session.role) || "admin",
+        email: (session && session.email) || String(email || "").trim(),
+      };
       try {
+        writeAdminToken(token);
         sessionStorage.setItem(ADMIN_SESSION_KEY, "true");
-        sessionStorage.setItem(SESSION_DETAIL_KEY, JSON.stringify(data || { role: "admin" }));
+        sessionStorage.setItem(SESSION_DETAIL_KEY, JSON.stringify(detail));
       } catch {}
-      return data;
+      return { session: Object.assign({ token }, detail), ...detail };
     },
 
     /* Shopper checkout — public by design, so this sends no api key.
@@ -423,69 +615,19 @@
       return Array.isArray(data.products) ? data.products : [];
     },
 
-    /* Public read by design: the order list is fetched with no ADMIN_API_KEY
-       requirement — a missing or empty key must never block this GET. The
-       key is only ever attached to admin writes (status, delete, archive).
-       Zero-glitch read: cache:'no-store' + ?_t=Date.now() buster, an
-       AbortController timeout, and one automatic 1s retry on transient
-       lock/HTML/5xx failures. */
+    /* Admin-only read: orders carry customer PII, so a runtime token is
+       required and attached to the GET query by gasEndpoint(). Missing token
+       fails fast before any network request is made. */
     fetchOrders: async () => {
       if (!gasConfigured()) return [];
-      const bust = (url) => {
-        try {
-          const u = new URL(url, window.location.href);
-          u.searchParams.set("_t", String(Date.now()));
-          return u.toString();
-        } catch {
-          const sep = url.indexOf("?") === -1 ? "?" : "&";
-          return url + sep + "_t=" + Date.now();
-        }
-      };
-      const attempt = async () => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), CONFIG.REQUEST_TIMEOUT_MS);
-        try {
-          const response = await fetch(bust(gasEndpoint("orders")), {
-            method: "GET",
-            cache: "no-store",
-            signal: controller.signal,
-            headers: { Accept: "application/json" },
-          });
-          if (!response.ok) {
-            throw new Error(`Google Apps Script responded with HTTP ${response.status}`);
-          }
-          const text = await response.text();
-          if (/^\s*</.test(text) && /<!DOCTYPE|<html/i.test(text)) {
-            throw new Error("Apps Script returned a transient HTML error page; retrying");
-          }
-          let data;
-          try {
-            data = JSON.parse(text);
-          } catch {
-            throw new Error("Apps Script returned non-JSON; retrying");
-          }
-          const unwrapped = unwrapGas(data);
-          /* The deployed Web App returns the order list as a bare JSON array of
-             sheet rows; local envelope builds answer { orders: [...] }. Accept
-             both, and surface an error payload instead of a silent blank table. */
-          if (Array.isArray(unwrapped)) return unwrapped;
-          if (unwrapped && unwrapped.error) throw new Error(String(unwrapped.error));
-          return Array.isArray(unwrapped.orders) ? unwrapped.orders : [];
-        } finally {
-          clearTimeout(timer);
-        }
-      };
-      try {
-        return await attempt();
-      } catch (firstError) {
-        const msg = String((firstError && firstError.message) || firstError || "");
-        const transient =
-          /lock|timeout|abort|transient|try again|temporar|non-JSON|HTML error/i.test(msg) ||
-          /HTTP (429|500|502|503|504)/.test(msg);
-        if (!transient) throw firstError;
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        return await attempt();
-      }
+      if (!readAdminToken()) throw new Error("Admin sign-in required.");
+      const unwrapped = await gasRequest("orders", null, true);
+      /* The deployed Web App returns the order list as a bare JSON array of
+         sheet rows; local envelope builds answer { orders: [...] }. Accept
+         both, and surface an error payload instead of a silent blank table. */
+      if (Array.isArray(unwrapped)) return unwrapped;
+      if (unwrapped && unwrapped.error) throw new Error(String(unwrapped.error));
+      return Array.isArray(unwrapped.orders) ? unwrapped.orders : [];
     },
 
     /* The dashboard's isDelivered() treats "delivered" and "completed" as the
@@ -498,14 +640,15 @@
       });
     },
 
-    updateOrder: (orderId, status) => gasRequest("updateOrderStatus", { orderId, status }),
+    updateOrder: (orderId, status) =>
+      gasRequest("updateOrderStatus", { orderId, status }, true),
 
     /* Canonical status writer the admin dashboard calls. Accepts either
        casing ("Delivered"/"delivered") and always persists Title Case, which
        is what the Sheet's Status column and the dashboard toast display. */
     updateOrderStatus: (orderId, status) => {
       const next = String(status || "").toLowerCase() === "delivered" ? "Delivered" : "Pending";
-      return gasRequest("updateOrderStatus", { orderId, status: next });
+      return gasRequest("updateOrderStatus", { orderId, status: next }, true);
     },
 
     getAppsScriptUrl: () => String(CONFIG.APPS_SCRIPT_URL || "").trim(),
@@ -515,7 +658,7 @@
        order_id, so filing the same sale twice updates the one entry. */
     archiveOrder: (record) => {
       const order = record && typeof record === "object" ? record : { orderId: String(record) };
-      return gasRequest("archiveOrder", { order });
+      return gasRequest("archiveOrder", { order }, true);
     },
 
     /* Delete is idempotent by Order ID: the id is trimmed before send, the
@@ -528,7 +671,7 @@
       const id = String(orderId === undefined || orderId === null ? "" : orderId).trim();
       if (!id) throw new Error("deleteOrder needs an orderId.");
       try {
-        return await gasRequest("deleteOrder", { orderId: id });
+        return await gasRequest("deleteOrder", { orderId: id }, true);
       } catch (error) {
         if (/No order with id/i.test(String((error && error.message) || error || ""))) {
           return { ok: true, alreadyGone: true, deletedId: id };
@@ -540,7 +683,7 @@
       const id = String(orderId === undefined || orderId === null ? "" : orderId).trim();
       if (!id) throw new Error("deleteOrder needs an orderId.");
       try {
-        return await gasRequest("deleteOrder", { orderId: id });
+        return await gasRequest("deleteOrder", { orderId: id }, true);
       } catch (error) {
         if (/No order with id/i.test(String((error && error.message) || error || ""))) {
           return { ok: true, alreadyGone: true, deletedId: id };
@@ -554,21 +697,23 @@
        threw TypeError in backend mode); now persists via the updateDeliveryDate
        action in Code.gs, which creates the column on legacy sheets. Retries
        ride on gasRequest's transient handling. */
-    updateOrderDeliveryDate: (orderId, date) => gasRequest("updateDeliveryDate", { orderId, date }),
-    updateDeliveryDate: (orderId, date) => gasRequest("updateDeliveryDate", { orderId, date }),
+    updateOrderDeliveryDate: (orderId, date) =>
+      gasRequest("updateDeliveryDate", { orderId, date }, true),
+    updateDeliveryDate: (orderId, date) =>
+      gasRequest("updateDeliveryDate", { orderId, date }, true),
 
     /* Payment-status writer for the dashboard's interactive PAYMENT pill.
        Sends the canonical paymentStatus key (Code.gs also accepts `status`);
        kept distinct from updateOrderStatus so payment and fulfilment never
        overwrite each other. */
     updateOrderPaymentStatus: (orderId, paymentStatus) =>
-      gasRequest("updateOrderPaymentStatus", { orderId, paymentStatus }),
+      gasRequest("updateOrderPaymentStatus", { orderId, paymentStatus }, true),
     updateOrderPayment: (orderId, paymentStatus) =>
-      gasRequest("updateOrderPaymentStatus", { orderId, paymentStatus }),
+      gasRequest("updateOrderPaymentStatus", { orderId, paymentStatus }, true),
 
-    addProduct: (product) => gasRequest("addProduct", { product }),
-    updateProduct: (product) => gasRequest("updateProduct", { product }),
-    updateStock: (id, stock) => gasRequest("updateStock", { id, stock }),
+    addProduct: (product) => gasRequest("addProduct", { product }, true),
+    updateProduct: (product) => gasRequest("updateProduct", { product }, true),
+    updateStock: (id, stock) => gasRequest("updateStock", { id, stock }, true),
 
     /* Recycle-bin Permanent Delete: removes the product's row from the
        "Products" tab by Product ID. Idempotent like deleteOrder — a "No
@@ -579,7 +724,7 @@
       const id = String(productId === undefined || productId === null ? "" : productId).trim();
       if (!id) throw new Error("deleteProduct needs an id.");
       try {
-        return await gasRequest("deleteProduct", { id: id });
+        return await gasRequest("deleteProduct", { id: id }, true);
       } catch (error) {
         if (/No product with id/i.test(String((error && error.message) || error || ""))) {
           return { ok: true, alreadyGone: true, deletedId: id };
@@ -632,6 +777,8 @@
     const syncOrderStatus = (orderId, status) => {
       const next = normalize(status);
       const payload = { action: "updateOrderStatus", orderId, status: next };
+      const token = readAdminToken();
+      if (!token) return Promise.reject(new Error("Admin sign-in required."));
       if (gasBackend && typeof gasBackend.updateOrderStatus === "function") {
         return gasBackend.updateOrderStatus(orderId, next);
       }
@@ -640,7 +787,7 @@
       return fetch(url, {
         method: "POST",
         headers: { "Content-Type": "text/plain", Accept: "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify(Object.assign({}, payload, { apiKey: token })),
       }).then((response) => {
         if (!response.ok) {
           throw new Error(`Google Apps Script responded with HTTP ${response.status}`);
@@ -713,6 +860,8 @@
   var VERIFIED_STORAGE_KEY = "lurei_verified_products";
   var ADMIN_NEW_STORAGE_KEY = "lurei_new_admin_products";
   var RECYCLE_BIN_STORAGE_KEY = "lurei_recycle_bin";
+  var QUARANTINE_LOG_KEY = "lurei_quarantine_log";
+  var QUARANTINE_LOG_LIMIT = 80;
 
   /* A full-resolution phone photo is several megabytes of Base64 and would
      fill localStorage on its own. Every upload is therefore redrawn onto a
@@ -1125,33 +1274,15 @@
 
   var sanitizeImage = function (value) {
     if (typeof value !== "string") return "";
-    var trimmed = value.trim();
-    if (!trimmed) return "";
-    if (/^data:/i.test(trimmed)) {
-      if (!/^data:image\//i.test(trimmed)) return "";
-      /* Base64 uploads from the editor: keep complete payloads, drop
-         truncated poison. (Non-base64 data URLs keep prior behaviour.) */
-      if (trimmed.indexOf(";base64,") !== -1) {
-        return isValidImageDataUrl(trimmed) ? trimmed : "";
-      }
-      return trimmed;
-    }
-    if (REMOTE_IMAGE.test(trimmed)) return trimmed;
-    if (trimmed.replace(/^\.\//, "").indexOf(DEAD_IMAGE_FOLDER) === 0) return "";
-
-    /* Normalises any in-tree path onto assets/products/ so both the built-in
-     * dataset and admin edits resolve the same way. */
-    var relative = trimmed.replace(/^\.\//, "");
-    if (relative.indexOf("assets/") === 0) {
-      var leaf = relative.split("/").pop();
-      if (leaf) return CANONICAL_IMAGE_FOLDER + leaf;
-    }
-    return trimmed;
+    /* Only canonical files under assets/products/ that belong to one of the
+       verified catalogue rows survive. Data URLs, remote URLs and unknown or
+       dead-folder paths are rejected outright — the storefront never probes
+       arbitrary or unverified locations. */
+    return canonicalVerifiedImage(value);
   };
 
-  /* A product may carry several photos now. Each is normalised through the same
-     rules as the single image (remote/base64 kept, dead folder dropped), and
-     duplicates are collapsed so a re-upload cannot inflate the gallery. */
+  /* A product may carry several photos now. Every entry must resolve to the
+     canonical verified product image; duplicates collapse. */
   var sanitizeImages = function (value) {
     if (!Array.isArray(value)) return [];
     var out = [];
@@ -1162,42 +1293,78 @@
     return out;
   };
 
-  var sanitize = function (raw) {
-    var product = {};
-    product.id = raw.id !== undefined && raw.id !== null ? raw.id : null;
-    product.title = String(raw.title || raw.name || "").trim();
-    product.price = toNumber(raw.price);
-    product.category = String(raw.category || "").trim() || priceBucketFor(raw.price);
-    product.type = String(raw.type || "").trim() || "earrings";
-    product.image = sanitizeImage(raw.image);
-    product.images = sanitizeImages(raw.images);
-
-    /* Multi-angle schema: the gallery is the canonical photo list. A legacy
-       product carrying only a single `image` string automatically loads as
-       images[0], and a saved gallery always claims the primary slot so the
-       two fields can never disagree after an upgrade. */
-    if (product.images.length) {
-      product.image = product.images[0];
-    } else if (product.image) {
-      product.images = [product.image];
+  var sanitizeCataloguePrice = function (value) {
+    if (value === null || value === undefined || value === "") return null;
+    var num = toNumber(value);
+    if (num === null || !isFinite(num) || num <= 0 || num > MAX_CATALOGUE_PRICE) {
+      return null;
     }
-    product.description = String(raw.description || raw.desc || "").trim();
-    product.badge = raw.badge ? String(raw.badge).trim() : "";
-    product.stock = stockFor(raw.stock);
-    /* The count and the flag are now independent. A count of 0 means "ample /
-       untallied" and must never be laundered into a sold-out state here, so
-       only the stored boolean decides that. */
-    product.outOfStock = raw.outOfStock === true;
-    /* Storage / creation timestamp: preserved verbatim through every save so
-       the exact "when was this stored?" answer survives rewrites, sweeps and
-       confirmation passes. Missing on a legacy record merely reads as absent —
-       the vault writer below stamps those once, permanently. */
-    product.dateAdded = normalizeDateAdded(raw.dateAdded);
+    return Math.round(num * 100) / 100;
+  };
+
+  /* Returns a number, null (not tallied) or false for an explicit invalid
+     value so sanitize() can reject the whole record. */
+  var sanitizeCatalogueStock = function (value) {
+    if (value === null || value === undefined || value === "") return null;
+    var num = null;
+    if (typeof value === "number") {
+      num = isFinite(value) ? value : null;
+    } else if (typeof value === "string") {
+      var trimmed = value.trim();
+      if (/^\d+$/.test(trimmed)) num = Number(trimmed);
+    }
+    if (num === null || !isFinite(num) || Math.floor(num) !== num) return false;
+    if (num < 0 || num > MAX_CATALOGUE_STOCK) return false;
+    return num;
+  };
+
+  var sanitize = function (raw) {
+    if (!isPlainProduct(raw)) return null;
+    /* The allowlist is the single source of truth: a record is accepted only
+       when its id resolves to one of the 50 verified rows, or (for legacy
+       rows without an id) its photo resolves to a verified canonical file. */
+    var verified = resolveVerifiedProductRow(raw);
+    if (!verified) return null;
+
+    var priceSource =
+      raw.price !== undefined && raw.price !== null && raw.price !== ""
+        ? raw.price
+        : verified.price;
+    var price = sanitizeCataloguePrice(priceSource);
+    if (price === null) return null;
+    var stock = sanitizeCatalogueStock(raw.stock);
+    if (stock === false) return null;
+
+    /* Identity and copy are locked to the verified allowlist row; only the
+       operational metadata below may be edited by an admin. */
+    var product = {
+      id: verified.id,
+      title: verified.title,
+      price: price,
+      category: verified.category,
+      type: verified.type,
+      image: verified.image,
+      images: [verified.image],
+      description: verified.description,
+      badge: raw.badge ? String(raw.badge).trim() : "",
+      stock: stock,
+      /* The count and the flag are independent. A count of 0 means "ample /
+         untallied" and must never be laundered into a sold-out state here. */
+      outOfStock: raw.outOfStock === true,
+      dateAdded: normalizeDateAdded(raw.dateAdded),
+    };
     return product;
   };
 
   var isUsable = function (product) {
-    return !!product.title && product.price !== null && product.price > 0;
+    return (
+      !!product &&
+      !!product.title &&
+      product.price !== null &&
+      product.price > 0 &&
+      product.price <= MAX_CATALOGUE_PRICE &&
+      isAllowlistedProductId(product.id)
+    );
   };
 
   var productIdKey = function (value) {
@@ -1280,6 +1447,7 @@
     return rawProducts
       .filter(isPlainProduct)
       .map(sanitize)
+      .filter(Boolean)
       .filter(isUsable)
       .filter(function (product) {
         return !blockReasonForProduct(product, blockState, {
@@ -1303,22 +1471,98 @@
   var transientStore = null;
   var cachedLocalEnvelope = null;
 
-  var parseStoredJSON = function (value, fallback) {
+  /* Malformed cache values are never allowed to throw through a read path.
+     They are logged to a bounded quarantine audit trail and the corrupt key
+     is removed so every subsequent load starts clean. */
+  var recordQuarantine = function (key, reason, detail) {
+    if (!key) return;
+    try {
+      var log = [];
+      try {
+        var rawLog = localStorage.getItem(QUARANTINE_LOG_KEY);
+        var parsedLog = rawLog ? JSON.parse(rawLog) : [];
+        if (Array.isArray(parsedLog)) log = parsedLog;
+      } catch (logError) {
+        log = [];
+      }
+      log.push({
+        key: String(key),
+        reason: String(reason || "invalid stored payload"),
+        detail: String(detail || "").slice(0, 120),
+        at: new Date().toISOString(),
+      });
+      if (log.length > QUARANTINE_LOG_LIMIT) {
+        log = log.slice(log.length - QUARANTINE_LOG_LIMIT);
+      }
+      localStorage.setItem(QUARANTINE_LOG_KEY, JSON.stringify(log));
+    } catch (error) {}
+  };
+
+  var quarantineStoredKey = function (key, reason, detail) {
+    if (!key) return false;
+    if (key === QUARANTINE_LOG_KEY || key === "lurei_catalog_purity_guard") return false;
+    var existed = false;
+    try {
+      existed = localStorage.getItem(key) !== null;
+      if (existed) localStorage.removeItem(key);
+    } catch (error) {}
+    recordQuarantine(key, reason, detail);
+    return existed;
+  };
+
+  var parseStoredJSON = function (value, fallback, key) {
+    if (value === null || value === undefined) return fallback;
     try {
       return JSON.parse(value);
     } catch (error) {
+      if (key) quarantineStoredKey(key, "malformed JSON", error && error.message);
       return fallback;
     }
   };
 
+  /* Any catalogue wrapper shape ({ products: [...] }, { version: 2, products },
+     or a bare array) unwraps to its product-row array. Returns null when the
+     value is neither shape. */
+  var unwrapProductRows = function (parsed) {
+    if (Array.isArray(parsed)) return parsed;
+    if (isPlainProduct(parsed) && Array.isArray(parsed.products)) return parsed.products;
+    return null;
+  };
+
+  var normalizeRemovedList = function (value) {
+    if (!Array.isArray(value)) return [];
+    var seen = {};
+    var out = [];
+    value.forEach(function (entry) {
+      if (entry === null || entry === undefined) return;
+      var key = String(entry).trim();
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      out.push(key);
+    });
+    return out;
+  };
+
   var readStoreMeta = function () {
-    var meta = parseStoredJSON(readFlag(STORE_META_KEY), null);
-    if (!isPlainProduct(meta) || meta.chunked !== true || !meta.generation) return null;
+    var raw = readFlag(STORE_META_KEY);
+    if (raw === null || raw === undefined || raw === "") return null;
+    var meta = parseStoredJSON(raw, null, STORE_META_KEY);
+    if (meta === null) return null;
+    if (!isPlainProduct(meta) || meta.chunked !== true || !meta.generation) {
+      quarantineStoredKey(STORE_META_KEY, "invalid store metadata");
+      return null;
+    }
     var count = Number(meta.chunkCount);
-    if (!isFinite(count) || count < 0 || Math.floor(count) !== count) return null;
+    if (!isFinite(count) || count < 0 || Math.floor(count) !== count) {
+      quarantineStoredKey(STORE_META_KEY, "invalid chunk count");
+      return null;
+    }
     var version = Number(meta.version);
     if (meta.version !== undefined && meta.version !== null) {
-      if (!isFinite(version) || version < 1) return null;
+      if (!isFinite(version) || version < 1) {
+        quarantineStoredKey(STORE_META_KEY, "invalid store version");
+        return null;
+      }
     }
     return meta;
   };
@@ -1332,11 +1576,24 @@
     var products = [];
 
     for (var index = 0; index < count; index++) {
-      var raw = readFlag(chunkKeyFor(meta.generation, index));
-      if (raw === null) return null;
+      var key = chunkKeyFor(meta.generation, index);
+      var raw = readFlag(key);
+      if (raw === null) {
+        quarantineStoredKey(STORE_META_KEY, "missing catalogue chunk");
+        return null;
+      }
 
-      var chunk = parseStoredJSON(raw, null);
-      if (!Array.isArray(chunk)) return null;
+      var parsedChunk = parseStoredJSON(raw, null, key);
+      if (parsedChunk === null) {
+        quarantineStoredKey(STORE_META_KEY, "corrupt catalogue chunk");
+        return null;
+      }
+      var chunk = unwrapProductRows(parsedChunk);
+      if (!chunk) {
+        quarantineStoredKey(key, "invalid catalogue chunk shape");
+        quarantineStoredKey(STORE_META_KEY, "invalid catalogue chunk shape");
+        return null;
+      }
       products = products.concat(chunk);
     }
 
@@ -1346,6 +1603,7 @@
     if (meta.productCount !== undefined && meta.productCount !== null) {
       var promised = Number(meta.productCount);
       if (!isFinite(promised) || promised < 0 || products.length !== promised) {
+        quarantineStoredKey(STORE_META_KEY, "chunk count mismatch");
         return null;
       }
     }
@@ -1353,7 +1611,7 @@
     return {
       version: STORE_VERSION,
       products: products,
-      removed: Array.isArray(meta.removed) ? meta.removed.map(String) : [],
+      removed: normalizeRemovedList(meta.removed),
     };
   };
 
@@ -1383,8 +1641,20 @@
     /* One-time migration path: an older build wrote the whole store (or a
        bare product array) under a single key. It stays readable until the
        first chunked save replaces it. */
+    var masterRaw = readFlag(MASTER_STORAGE_KEY);
+    var masterPayload = null;
+    if (masterRaw !== null && masterRaw !== undefined && masterRaw !== "") {
+      var parsedMaster = parseStoredJSON(masterRaw, null, MASTER_STORAGE_KEY);
+      if (parsedMaster !== null) {
+        if (unwrapProductRows(parsedMaster)) {
+          masterPayload = parsedMaster;
+        } else {
+          quarantineStoredKey(MASTER_STORAGE_KEY, "invalid catalogue wrapper");
+        }
+      }
+    }
     return {
-      payload: parseStoredJSON(readFlag(MASTER_STORAGE_KEY), null),
+      payload: masterPayload,
       updatedAt: 0,
     };
   };
@@ -1420,17 +1690,58 @@
 
     if (!isPlainProduct(parsed)) return { version: 1, products: [], removed: [] };
 
-    var removed = Array.isArray(parsed.removed)
-      ? parsed.removed.map(String).filter(function (id) {
-          return id !== "";
-        })
-      : [];
+    var rows = Array.isArray(parsed.products) ? parsed.products : [];
+    var removed = normalizeRemovedList(parsed.removed);
 
     return {
       version: 1,
-      products: filterStoredProducts(parsed.products, removed),
+      products: filterStoredProducts(rows, removed),
       removed: removed,
     };
+  };
+
+  /* Cart/wishlist rows are pruned against the same allowlist and purge/bin
+     state as the catalogue, so a deleted or unverified item can never linger
+     in a shopper's bag or saved list. Only line metadata (quantity) survives;
+     title/image/price fall back to the verified canonical record. */
+  var sanitizeShopperItem = function (item, blockState) {
+    if (!isPlainProduct(item)) return null;
+    if (!isAllowlistedProductId(item.id)) return null;
+    var verified = verifiedRowById(item.id);
+    if (!verified) return null;
+    var price = sanitizeCataloguePrice(item.price);
+    if (price === null) price = verified.price;
+    var state = blockState || makeBlockState(readStore().removed);
+    var probe = {
+      id: verified.id,
+      title: verified.title,
+      price: price,
+      category: verified.category,
+      type: verified.type,
+      image: verified.image,
+      images: [verified.image],
+      description: verified.description,
+    };
+    if (dummyReasonFor(probe)) return null;
+    if (
+      blockReasonForProduct(probe, state, {
+        matchPurgeTitle: true,
+        matchBinTitle: true,
+      })
+    ) {
+      return null;
+    }
+    var out = Object.assign({}, item, {
+      id: verified.id,
+      title: verified.title,
+      image: verified.image,
+      price: price,
+    });
+    if (Object.prototype.hasOwnProperty.call(item, "quantity")) {
+      var qty = Number(item.quantity);
+      out.quantity = isFinite(qty) && qty > 0 ? Math.floor(qty) : 1;
+    }
+    return out;
   };
 
   var buildChunks = function (products) {
@@ -1731,9 +2042,11 @@
       if (!missing.length) return false;
       var bin = readRecycleBin();
       missing.forEach(function (entry) {
+        var clean = sanitize(entry.product);
+        if (!clean) return;
         bin.unshift({
-          id: String(entry.id),
-          product: sanitize(entry.product),
+          id: String(clean.id),
+          product: clean,
           deletedAt: normalizeDateAdded(entry.deletedAt) || new Date().toISOString(),
           origin: String(entry.origin || "recovered"),
         });
@@ -1779,12 +2092,12 @@
   var pendingIndexedDbWrite = null;
 
   var flushIndexedDbWrite = function () {
-    if (!pendingIndexedDbWrite) return;
+    if (!pendingIndexedDbWrite) return Promise.resolve(false);
     var record = pendingIndexedDbWrite;
     pendingIndexedDbWrite = null;
     clearTimeout(idbWriteTimer);
     idbWriteTimer = null;
-    writeCatalogueDb(record.payload, record.updatedAt);
+    return writeCatalogueDb(record.payload, record.updatedAt);
   };
 
   var scheduleIndexedDbWrite = function (payload, updatedAt, immediate) {
@@ -1806,15 +2119,16 @@
   var sanitizeMirrorPayload = function (rawPayload) {
     var source = rawPayload;
     if (Array.isArray(source)) source = { products: source, removed: [] };
-    if (!isPlainProduct(source) || !Array.isArray(source.products)) return null;
+    if (!isPlainProduct(source)) return null;
+    var rows = unwrapProductRows(source);
+    if (!rows) return null;
 
-    var removed = Array.isArray(source.removed)
-      ? source.removed.map(String).filter(function (id) { return id !== ""; })
-      : [];
+    var removed = normalizeRemovedList(source.removed);
     var blockState = makeBlockState(removed);
-    var products = source.products
+    var products = rows
       .filter(isPlainProduct)
       .map(sanitize)
+      .filter(Boolean)
       .filter(isUsable)
       .filter(function (product) {
         return !blockReasonForProduct(product, blockState, {
@@ -2001,8 +2315,14 @@
   };
 
   var readPurgeRegistry = function () {
-    var parsed = parseStoredJSON(readFlag(PURGE_STORAGE_KEY), []);
-    if (!Array.isArray(parsed)) return [];
+    var raw = readFlag(PURGE_STORAGE_KEY);
+    if (raw === null || raw === undefined || raw === "") return [];
+    var parsed = parseStoredJSON(raw, null, PURGE_STORAGE_KEY);
+    if (parsed === null) return [];
+    if (!Array.isArray(parsed)) {
+      quarantineStoredKey(PURGE_STORAGE_KEY, "invalid purge registry");
+      return [];
+    }
     return parsed.filter(function (entry) {
       if (!isPlainProduct(entry)) return false;
       var hasTitle = typeof entry.title === "string" && entry.title.trim() !== "";
@@ -2066,11 +2386,16 @@
    * who is richer loses nothing — the written row is the UNION of both so
    * even a partial old record cannot degrade the vault. */
   var readVerifiedRawRows = function () {
-    var parsed = parseStoredJSON(readFlag(VERIFIED_STORAGE_KEY), null);
-    var rows = null;
-    if (Array.isArray(parsed)) rows = parsed;
-    else if (isPlainProduct(parsed) && Array.isArray(parsed.products)) rows = parsed.products;
-    return rows || [];
+    var raw = readFlag(VERIFIED_STORAGE_KEY);
+    if (raw === null || raw === undefined || raw === "") return [];
+    var parsed = parseStoredJSON(raw, null, VERIFIED_STORAGE_KEY);
+    if (parsed === null) return [];
+    var rows = unwrapProductRows(parsed);
+    if (!rows) {
+      quarantineStoredKey(VERIFIED_STORAGE_KEY, "invalid verified vault wrapper");
+      return [];
+    }
+    return rows;
   };
 
   var readVerifiedBase = function () {
@@ -2078,6 +2403,7 @@
     return readVerifiedRawRows()
       .filter(isPlainProduct)
       .map(sanitize)
+      .filter(Boolean)
       .filter(isUsable)
       .filter(function (row) {
         return !blockReasonForProduct(row, purgeState, { matchPurgeTitle: false });
@@ -2093,7 +2419,10 @@
      Without this freeze, the registry would re-derive each commit against
      the growing vault and silently drop admin rows. */
   var readVerifiedCore = function () {
-    var parsed = parseStoredJSON(readFlag(VERIFIED_STORAGE_KEY), null);
+    var raw = readFlag(VERIFIED_STORAGE_KEY);
+    var parsed = raw === null || raw === undefined || raw === ""
+      ? null
+      : parseStoredJSON(raw, null, VERIFIED_STORAGE_KEY);
     var rows = [];
     var members = null;
     if (Array.isArray(parsed)) {
@@ -2101,6 +2430,8 @@
     } else if (isPlainProduct(parsed) && Array.isArray(parsed.products)) {
       rows = parsed.products;
       if (Array.isArray(parsed.members)) members = parsed.members;
+    } else if (parsed !== null && raw !== null && raw !== undefined && raw !== "") {
+      quarantineStoredKey(VERIFIED_STORAGE_KEY, "invalid verified vault wrapper");
     }
 
     /* Legacy vault (no frozen member list): fall back to every row. */
@@ -2179,7 +2510,11 @@
 
     /* The frozen member list: read it from the existing payload if the vault
        was already locked; it must never grow afterwards. */
-    var existingVaultPayload = parseStoredJSON(readFlag(VERIFIED_STORAGE_KEY), null);
+    var existingVaultPayload = parseStoredJSON(
+      readFlag(VERIFIED_STORAGE_KEY),
+      null,
+      VERIFIED_STORAGE_KEY
+    );
     var members = isPlainProduct(existingVaultPayload) && Array.isArray(existingVaultPayload.members)
       ? existingVaultPayload.members.slice()
       : null;
@@ -2201,7 +2536,7 @@
     incoming.forEach(function (entry) {
       if (isDummyItem(entry)) return;
       var clean = sanitize(entry);
-      if (!isUsable(clean)) return;
+      if (!clean || !isUsable(clean)) return;
 
       var id = clean.id === null || clean.id === undefined ? "" : String(clean.id);
       var titleKey = normalizeTitle(clean.title);
@@ -2273,10 +2608,11 @@
           version: STORE_VERSION,
           products: vault.map(function (row) {
             var lite = sanitize(row);
+            if (!lite) return null;
             delete lite.images;
             delete lite.description;
             return lite;
-          }),
+          }).filter(Boolean),
           members: members,
           lockedAt: new Date().toISOString(),
         };
@@ -2309,16 +2645,18 @@
     });
     if (!Object.keys(wantedIds).length && !Object.keys(wantedTitles).length) return false;
 
-    var parsed = parseStoredJSON(readFlag(VERIFIED_STORAGE_KEY), null);
-    var rows = null;
-    var members = null;
-    if (Array.isArray(parsed)) {
-      rows = parsed;
-    } else if (isPlainProduct(parsed) && Array.isArray(parsed.products)) {
-      rows = parsed.products;
-      if (Array.isArray(parsed.members)) members = parsed.members.slice();
+    var vaultRaw = readFlag(VERIFIED_STORAGE_KEY);
+    if (vaultRaw === null || vaultRaw === undefined || vaultRaw === "") return false;
+    var parsed = parseStoredJSON(vaultRaw, null, VERIFIED_STORAGE_KEY);
+    if (parsed === null) return false;
+    var rows = unwrapProductRows(parsed);
+    var members = isPlainProduct(parsed) && Array.isArray(parsed.members)
+      ? parsed.members.slice()
+      : null;
+    if (!rows) {
+      quarantineStoredKey(VERIFIED_STORAGE_KEY, "invalid verified vault wrapper");
+      return false;
     }
-    if (!rows) return false;
 
     var kept = rows.filter(function (row) {
       if (!isPlainProduct(row)) return true;
@@ -2353,10 +2691,11 @@
             version: STORE_VERSION,
             products: payloadRows.map(function (row) {
               var lite = sanitize(row);
+              if (!lite) return null;
               delete lite.images;
               delete lite.description;
               return lite;
-            }),
+            }).filter(Boolean),
             members: payload.members,
             lockedAt: new Date().toISOString(),
           };
@@ -2390,11 +2729,15 @@
    * is "admin-added" when it neither belongs to the built-in defaults nor
    * to the verified vault. */
   var readAdminNew = function () {
-    var parsed = parseStoredJSON(readFlag(ADMIN_NEW_STORAGE_KEY), null);
-    var rows = null;
-    if (Array.isArray(parsed)) rows = parsed;
-    else if (isPlainProduct(parsed) && Array.isArray(parsed.products)) rows = parsed.products;
-    if (!rows) return [];
+    var raw = readFlag(ADMIN_NEW_STORAGE_KEY);
+    if (raw === null || raw === undefined || raw === "") return [];
+    var parsed = parseStoredJSON(raw, null, ADMIN_NEW_STORAGE_KEY);
+    if (parsed === null) return [];
+    var rows = unwrapProductRows(parsed);
+    if (!rows) {
+      quarantineStoredKey(ADMIN_NEW_STORAGE_KEY, "invalid admin registry wrapper");
+      return [];
+    }
     /* Dummy/test, tombstoned, recycled and permanently purged entries are
        filtered on every read, so an erroneous row that slipped into
        "lurei_new_admin_products" can never reach the storefront, the
@@ -2404,6 +2747,7 @@
     return rows
       .filter(isPlainProduct)
       .map(sanitize)
+      .filter(Boolean)
       .filter(isUsable)
       .filter(function (product) {
         return !blockReasonForProduct(product, blockState, {
@@ -2454,7 +2798,7 @@
     payload.products.forEach(function (product) {
       if (!isPlainProduct(product) || isDummyItem(product)) return;
       var clean = sanitize(product);
-      if (!isUsable(clean)) return;
+      if (!clean || !isUsable(clean)) return;
       var id = clean.id === null || clean.id === undefined ? "" : String(clean.id);
       if (id && removed[id]) return;
       if (
@@ -2484,11 +2828,23 @@
    * Restoring puts it straight back into the active catalogue; purging is
    * the only destructive step, and it must be done deliberately. */
   var readRecycleBin = function () {
-    var parsed = parseStoredJSON(readFlag(RECYCLE_BIN_STORAGE_KEY), null);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(function (entry) {
-      return isPlainProduct(entry) && isPlainProduct(entry.product);
+    var raw = readFlag(RECYCLE_BIN_STORAGE_KEY);
+    if (raw === null || raw === undefined || raw === "") return [];
+    var parsed = parseStoredJSON(raw, null, RECYCLE_BIN_STORAGE_KEY);
+    if (parsed === null) return [];
+    if (!Array.isArray(parsed)) {
+      quarantineStoredKey(RECYCLE_BIN_STORAGE_KEY, "invalid recycle bin");
+      return [];
+    }
+    var out = [];
+    parsed.forEach(function (entry) {
+      if (!isPlainProduct(entry) || !isPlainProduct(entry.product)) return;
+      if (isDummyItem(entry.product)) return;
+      var clean = sanitize(entry.product);
+      if (!clean || !isUsable(clean)) return;
+      out.push(Object.assign({}, entry, { id: String(clean.id), product: clean }));
     });
+    return out;
   };
 
   var writeRecycleBin = function (entries) {
@@ -2508,12 +2864,13 @@
           }
           if (isPlainProduct(lite.product)) {
             var product = sanitize(lite.product);
+            if (!product) return null;
             delete product.images;
             delete product.description;
             lite.product = product;
           }
           return lite;
-        });
+        }).filter(Boolean);
         localStorage.setItem(RECYCLE_BIN_STORAGE_KEY, JSON.stringify(slim));
       } catch (slimError) {
         console.warn(
@@ -2530,12 +2887,14 @@
 
   var addToRecycleBin = function (record) {
     if (!record || !isPlainProduct(record.product)) return false;
+    var clean = sanitize(record.product);
+    if (!clean) return false;
     var bin = readRecycleBin().filter(function (entry) {
       return String(entry.id) !== String(record.id);
     });
     bin.unshift({
-      id: String(record.id),
-      product: sanitize(record.product),
+      id: String(clean.id),
+      product: clean,
       deletedAt: normalizeDateAdded(record.deletedAt) || new Date().toISOString(),
       origin: String(record.origin || "admin-dashboard"),
     });
@@ -2607,11 +2966,15 @@
      jewellery only (earrings, rings, necklaces, bracelets, watches), so these
      off-catalogue shapes are quarantined wherever they surface. */
   var DUMMY_LEGACY_OFF_CATALOGUE_PATTERN =
-    /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|thobe|abaya|saree)\b/i;
-  /* Two-letter initials that appeared as junk placeholder rows in old caches;
-     only rejected when the row has neither a valid photo nor a description,
-     so a genuine product that happens to carry such a short name survives. */
-  var DUMMY_INITIALS_TITLES = { "mf": true, "al": true, "ob": true, "lp": true };
+    /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|prayer(?:\s+dress(?:es)?)?|lace\s+cuff(?:\s+prayer)?|frocks?|kids?\s*(?:frock|dress(?:es)?|set|co[-\s]?ord|cap)?|girls?'?\s*(?:frock|dress(?:es)?|set|cap)?|wom[ae]n'?s?\s*(?:lace|dress(?:es)?|frock|set|cap)|thobe|abaya|saree|hijab|burqa|niqab|moja(?:\s*caps?)?|caps?|dress(?:es)?|apparel|clothing|garments?)\b/i;
+  /* Short initials that appeared as junk placeholder rows in old caches.
+     These are always quarantined — even when the stale row borrowed a real
+     product photo or description — so GL/CS/TL/EI/WL can never paint an
+     initials monogram over a valid assets/products file. */
+  var DUMMY_INITIALS_TITLES = {
+    "gl": true, "cs": true, "tl": true, "ei": true, "wl": true,
+    "mf": true, "al": true, "ob": true, "lp": true,
+  };
 
   /* Junk rows observed in live storage: exact test-entry titles (matched
      after normalization) are always junk, and a bare category word ("ring",
@@ -2664,13 +3027,17 @@
     if (titleKey && DUMMY_EXACT_TITLES[titleKey]) {
       return "known junk test entry: " + title;
     }
+    var compactTitleKey = titleKey.replace(/\s+/g, "");
+    if (compactTitleKey && DUMMY_INITIALS_TITLES[compactTitleKey]) {
+      return "placeholder initials title: " + title;
+    }
     if (
       titleKey &&
-      (DUMMY_BARE_CATEGORY_TITLES[titleKey] || DUMMY_INITIALS_TITLES[titleKey]) &&
+      DUMMY_BARE_CATEGORY_TITLES[titleKey] &&
       !dummyHasAnyImage(product) &&
       !dummyHasAnyDescription(product)
     ) {
-      return "bare category/initials title with no photo or description: " + title;
+      return "bare category title with no photo or description: " + title;
     }
     if (DUMMY_TITLE_PATTERN.test(title)) return "generic seed title: " + title;
     if (DUMMY_TITLE_KEYWORD_PATTERN.test(title)) return "test keyword in title: " + title;
@@ -2751,11 +3118,17 @@
     "lurei_cart", "lurei_wishlist", "lurei_orders", "lurei_user", "lurei_currency",
     "lurei_created_categories", "lurei_admin_editing", "lurei_admin_edit_active",
     "lurei_gas_admin_session", "adminLoggedIn", "isAdminLoggedIn",
-    "is_admin_editing_mode",
+    "is_admin_editing_mode", "lurei_admin_token",
     /* The recycle bin holds DELIBERATELY deleted products. It must never be
        treated as a catalogue cache: sweeping it would resurrect pieces the
        owner removed, defeating the whole delete workflow. */
     RECYCLE_BIN_STORAGE_KEY,
+    /* Tombstone registry for permanently purged junk rows: its entries carry
+       junk titles on purpose, so the purity guard must never scrub them. */
+    PURGE_STORAGE_KEY,
+    /* Quarantine audit trail: records corrupt keys/rows for review and must
+       itself survive every scrub untouched. */
+    QUARANTINE_LOG_KEY,
   ];
   var NON_CATALOGUE_KEY_PATTERN =
     /(^|[_\-.])(cart|wishlist|order|invoice|user|auth|login|session|currency|categor|theme|consent|visit|config|flag|log|search|form|thank)(s)?($|[_\-.0-9])/i;
@@ -2877,7 +3250,7 @@
         if (isDummyItem(entry)) { recordPurge(entry, layer); return; }
 
         var clean = sanitize(entry);
-        if (!isUsable(clean)) return;
+        if (!clean || !isUsable(clean)) return;
         var priority = typeof rank === "number" ? rank : RECOVERY_LAYER.cache;
 
         var id = clean.id === null || clean.id === undefined ? "" : String(clean.id);
@@ -2986,20 +3359,34 @@
             /* The catalogue's own chunked keys: parse each independently
                so a broken generation still surrenders healthy chunks. */
             if (key.indexOf(STORE_CHUNK_PREFIX) === 0) {
-              var chunk = parseStoredJSON(raw, null);
-              if (Array.isArray(chunk)) {
+              var parsedChunk = area === localStorage
+                ? parseStoredJSON(raw, null, key)
+                : parseStoredJSON(raw, null);
+              var chunk = unwrapProductRows(parsedChunk);
+              if (chunk) {
                 chunk.forEach(function (entry) {
                   consider(entry, areaLabel + ": chunk", RECOVERY_LAYER.cache);
                 });
+              } else if (parsedChunk !== null && area === localStorage) {
+                quarantineStoredKey(key, "invalid catalogue chunk shape");
               }
               return;
             }
             if (key === MASTER_STORAGE_KEY) {
-              ingestValue(parseStoredJSON(raw, null), ctx, areaLabel + ": master key", 0);
+              ingestValue(
+                parseStoredJSON(raw, null, area === localStorage ? key : undefined),
+                ctx,
+                areaLabel + ": master key",
+                0
+              );
               return;
             }
             if (key === STORE_META_KEY) {
-              var meta = parseStoredJSON(raw, null);
+              var meta = parseStoredJSON(
+                raw,
+                null,
+                area === localStorage ? key : undefined
+              );
               if (meta && isPlainProduct(meta) && Array.isArray(meta.removed)) {
                 considerRemoved(meta.removed);
               }
@@ -3010,7 +3397,12 @@
             if (NON_CATALOGUE_KEY_PATTERN.test(key)) return;
 
             /* Unknown key that happens to hold product data: sweep it. */
-            ingestValue(parseStoredJSON(raw, null), ctx, areaLabel + ": " + key, 0);
+            ingestValue(
+              parseStoredJSON(raw, null, area === localStorage ? key : undefined),
+              ctx,
+              areaLabel + ": " + key,
+              0
+            );
           } catch (error) {}
         });
       };
@@ -3358,6 +3750,7 @@
     var cleanProducts = (Array.isArray(store.products) ? store.products : [])
       .filter(isPlainProduct)
       .map(sanitize)
+      .filter(Boolean)
       .filter(isUsable)
       .filter(function (product) {
         return !blockReasonForProduct(product, blockState, {
@@ -3455,6 +3848,7 @@
     /* readStore() has already filtered quarantined rows, but keep the byId
        map defensive so resolve() never revives anything through a default. */
     store.products.forEach(function (product) {
+      if (!isPlainProduct(product) || isUsable(product) === false) return;
       if (blockReasonForProduct(product, blockState, { matchPurgeTitle: false })) return;
       byId.set(String(product.id), product);
     });
@@ -3462,21 +3856,29 @@
     var merged = [];
     var seen = new Set();
 
-    /* Rows that the recovery sweep identified as dummy/test/legacy data, the
-       recycle bin holds, or the purge/tombstone registries block are excluded
-       from every default list (Sheets payload, built-in catalogue, legacy
-       dataset). Genuine store inventory is handled below and is never touched
-       by this base filter. */
-    base.forEach(function (product) {
+    /* Every default/Sheets row must resolve against the verified allowlist
+       before it can enter the DOM. Identity/copy stay locked to the canonical
+       verified record; a stored override can only change metadata. */
+    base.forEach(function (rawProduct) {
+      if (!isPlainProduct(rawProduct)) return;
+      if (dummyReasonFor(rawProduct)) return;
+      var product = sanitize(rawProduct);
+      if (!product || !isUsable(product)) return;
       if (blockReasonForProduct(product, blockState, { matchBinTitle: true })) return;
       var key = String(product.id);
       if (removed.indexOf(key) !== -1) return;
       var override = byId.get(key);
-      merged.push(override ? layer(product, override) : product);
+      var combined = override ? sanitize(layer(product, override)) : product;
+      if (!combined || !isUsable(combined)) return;
+      if (blockReasonForProduct(combined, blockState, { matchBinTitle: true })) return;
+      merged.push(combined);
       seen.add(key);
     });
 
-    store.products.forEach(function (product) {
+    store.products.forEach(function (rawProduct) {
+      if (!isPlainProduct(rawProduct)) return;
+      var product = sanitize(rawProduct);
+      if (!product || !isUsable(product)) return;
       var key = String(product.id);
       if (seen.has(key)) return;
       if (removed.indexOf(key) !== -1) return;
@@ -3511,8 +3913,12 @@
      touched has no store entry yet, so the patch seeds one — otherwise the
      built-in products would be the only ones that could not be edited. */
   var upsertOverrides = function (id, patch) {
+    if (!isAllowlistedProductId(id)) {
+      return { store: readStore(), added: false, changed: false };
+    }
     var store = readStore();
-    var key = String(id);
+    var key = String(verifiedRowById(id).id);
+    var safePatch = isPlainProduct(patch) ? patch : {};
     var index = store.products.findIndex(function (p) {
       return String(p.id) === key;
     });
@@ -3521,31 +3927,31 @@
       var seed = resolve(defaults).filter(function (p) {
         return String(p.id) === key;
       })[0];
-
-      if (!seed) return { store: store, added: false };
+      if (!seed) {
+        var canonical = verifiedRowById(key);
+        if (!canonical) return { store: store, added: false, changed: false };
+        seed = canonical;
+      }
 
       var created = sanitize({
-        id: id,
-        title: seed.title,
+        id: seed.id,
         price: seed.price,
-        category: seed.category,
-        type: seed.type,
-        image: seed.image,
-        description: seed.description,
         badge: seed.badge,
         stock: seed.stock,
         outOfStock: seed.outOfStock,
         dateAdded: seed.dateAdded,
       });
+      if (!created) return { store: store, added: false, changed: false };
 
-      var seed = sanitize(Object.assign({}, created, patch));
-      store.products.push(seed);
+      var next = sanitize(Object.assign({}, created, safePatch));
+      if (!next) throw new Error("Invalid product price or stock.");
+      store.products.push(next);
       return { store: store, added: true, changed: true };
     }
 
-    store.products[index] = sanitize(
-      Object.assign({}, store.products[index], patch)
-    );
+    var updated = sanitize(Object.assign({}, store.products[index], safePatch));
+    if (!updated) throw new Error("Invalid product price or stock.");
+    store.products[index] = updated;
     return { store: store, added: false, changed: true };
   };
 
@@ -3744,24 +4150,30 @@
     add: function (input) {
       var current = resolve(defaults);
       var id = nextId();
+      var source = isPlainProduct(input) ? input : {};
       var product = sanitize({
         id: id,
-        title: input.title,
-        price: input.price,
-        category: input.category,
-        type: input.type,
-        image: input.image,
-        images: input.images,
-        description: input.description,
-        badge: input.badge,
-        stock: stockFor(input.stock),
-        outOfStock: input.outOfStock === true,
+        title: source.title,
+        price: source.price,
+        category: source.category,
+        type: source.type,
+        image: source.image,
+        images: source.images,
+        description: source.description,
+        badge: source.badge,
+        stock: source.stock,
+        outOfStock: source.outOfStock === true,
         /* Exact creation timestamp of this admin publish. Every later save
            preserves it verbatim (see sanitize()), so the "when was this
            stored?" answer is permanent evidence, not a moving target. */
         dateAdded: new Date().toISOString(),
       });
 
+      if (!product) {
+        throw new Error(
+          "Only the 50 verified catalogue pieces can be published; new products are locked to the allowlist."
+        );
+      }
       if (!isUsable(product)) {
         throw new Error("A product needs a name and a price above 0 AED.");
       }
@@ -3879,7 +4291,7 @@
         if (!seed) seed = findProductRecord(key);
         if (seed) {
           var revived = sanitize(seed);
-          if (isUsable(revived)) next.products.push(revived);
+          if (revived && isUsable(revived)) next.products.push(revived);
         }
       }
 
@@ -3956,6 +4368,29 @@
         if (nextStore.removed.indexOf(key) === -1) nextStore.removed.push(key);
         commit(nextStore);
       } catch (error) {}
+
+      /* Commit durability: flush the tombstoned state to IndexedDB right
+         away, then scrub every local and mirror layer so the purged piece
+         cannot come back after an idle period or reload. */
+      try {
+        var flushed = flushIndexedDbWrite();
+        try {
+          runCatalogPurityGuard({ force: true });
+        } catch (guardError) {}
+        var scrubMirrors = function () {
+          try {
+            var pendingScrub = scrubIndexedDbPurity();
+            if (pendingScrub && typeof pendingScrub.catch === "function") {
+              pendingScrub.catch(function () {});
+            }
+          } catch (idbScrubError) {}
+        };
+        if (flushed && typeof flushed.then === "function") {
+          flushed.then(scrubMirrors, scrubMirrors);
+        } else {
+          scrubMirrors();
+        }
+      } catch (durabilityError) {}
 
       purgeProductFromSheets_(key);
       return true;
@@ -4040,6 +4475,8 @@
     adminIntentSessionKey: ADMIN_INTENT_SESSION_KEY,
     categories: CATEGORIES,
     defaultVault: DEFAULT_VERIFIED_VAULT,
+    sourceManifest: CATALOG_SOURCE_MANIFEST,
+    sourceFiles: CATALOG_SOURCE_MANIFEST.map(function (entry) { return entry.file; }),
     resolveCategoryValue: resolveCategoryValue,
     createdCategories: readCreatedCategories,
     categorySuggestionLabels: categorySuggestionLabels,
@@ -4061,6 +4498,14 @@
     isValidImageDataUrl: isValidImageDataUrl,
     sanitizeImage: sanitizeImage,
     sanitizeImages: sanitizeImages,
+    sanitizeProduct: sanitize,
+    sanitizeShopperItem: sanitizeShopperItem,
+    isAllowlistedProductId: isAllowlistedProductId,
+    verifiedRowById: verifiedRowById,
+    canonicalVerifiedImage: canonicalVerifiedImage,
+    maxCataloguePrice: MAX_CATALOGUE_PRICE,
+    maxCatalogueStock: MAX_CATALOGUE_STOCK,
+    quarantineLogKey: QUARANTINE_LOG_KEY,
     isDummyItem: isDummyItem,
     dummyReasonFor: dummyReasonFor,
     makeBlockState: makeBlockState,
@@ -4171,6 +4616,621 @@
      mirror — before the storefront boot below renders its grid. The boot
      awaits this same run via the shared memo before paint. */
 
+  /* ------------------------------------------------------------------ *
+   * One-time catalogue purity guard (boot / cache-load)
+   * ------------------------------------------------------------------ *
+   * Stale localStorage / sessionStorage / IndexedDB snapshots and
+   * mismatched Google Sheets rows from older builds can carry apparel
+   * (Prayer Dress, Kaftan, Kids Frock, MOJA Cap, co-ords, maxi dresses),
+   * dummy seeds ("iiehiia", "ring") or initials rows (GL/CS/TL/EI/WL).
+   * Every read path blocks them, and this versioned boot guard also
+   * scrubs them out of the persisted layers once so they cannot keep
+   * resurfacing or paint a monogram over a valid assets/products file.
+   * ------------------------------------------------------------------ */
+  var PURITY_GUARD_KEY = "lurei_catalog_purity_guard";
+  var PURITY_GUARD_VERSION = 3;
+  var lastPurityReport = null;
+
+  var isPurityScannableKey = function (key) {
+    if (!key) return false;
+    if (isCatalogueStorageKey(key)) return true;
+    if (NON_CATALOGUE_STORAGE_KEYS.indexOf(key) !== -1) return false;
+    if (NON_CATALOGUE_KEY_PATTERN.test(key)) return false;
+    return key.indexOf("lurei_") === 0;
+  };
+
+  var scrubLocalCatalogueStorage = function () {
+    var purged = [];
+    var purgeEntries = [];
+    var changedKeys = [];
+    var sessionChangedKeys = [];
+    if (typeof localStorage === "undefined" || !localStorage) {
+      return { purged: purged, changedKeys: changedKeys, sessionChangedKeys: sessionChangedKeys };
+    }
+
+    var blockState = null;
+    var binCheckState = null;
+    try {
+      blockState = makeBlockState(readStore().removed);
+    } catch (error) {
+      blockState = makeBlockState([]);
+    }
+    try {
+      binCheckState = makePurgeState();
+    } catch (error) {
+      binCheckState = makeBlockState([]);
+    }
+
+    var rowIdOf = function (row) {
+      if (!isPlainProduct(row)) return "";
+      return row.id === null || row.id === undefined ? "" : String(row.id);
+    };
+    var rowTitleOf = function (row) {
+      if (!isPlainProduct(row)) return "";
+      return String(row.title || row.name || "").trim();
+    };
+
+    /* Returns a non-empty reason when the row must be quarantined. */
+    var badRowReason = function (row, source, checkState) {
+      var id = rowIdOf(row);
+      var title = rowTitleOf(row);
+      var reason = "";
+      if (!isPlainProduct(row)) {
+        reason = "malformed product record";
+      } else {
+        var dummy = dummyReasonFor(row);
+        if (dummy) {
+          reason = dummy;
+        } else {
+          var clean = sanitize(row);
+          if (!clean) {
+            reason = "unverified/non-allowlisted product";
+          } else if (!isUsable(clean)) {
+            reason = "invalid product metadata";
+          } else {
+            var blocked = blockReasonForProduct(clean, checkState || blockState, {
+              matchPurgeTitle: true,
+              matchBinTitle: true,
+            });
+            if (blocked) reason = blocked;
+          }
+        }
+      }
+      if (!reason) return "";
+      purged.push({ id: id, title: title, source: source, reason: reason });
+      if (isPlainProduct(row) && dummyReasonFor(row)) {
+        purgeEntries.push({
+          id: id || undefined,
+          title: title,
+          reason: reason,
+          source: source,
+        });
+      }
+      return reason;
+    };
+
+    var scrubRows = function (rows, source) {
+      var kept = [];
+      var dirty = false;
+      (Array.isArray(rows) ? rows : []).forEach(function (row) {
+        if (badRowReason(row, source, blockState)) {
+          dirty = true;
+          return;
+        }
+        var clean = sanitize(row);
+        if (!clean) {
+          dirty = true;
+          return;
+        }
+        if (JSON.stringify(clean) !== JSON.stringify(row)) dirty = true;
+        kept.push(clean);
+      });
+      return { rows: kept, dirty: dirty };
+    };
+
+    var removeAreaKey = function (area, key, isLocal, reason) {
+      try {
+        area.removeItem(key);
+      } catch (removeError) {}
+      if (isLocal) quarantineStoredKey(key, reason);
+      else recordQuarantine("session:" + key, reason);
+    };
+
+    var readAreaValue = function (area, key, isLocal) {
+      var raw = null;
+      try {
+        raw = area.getItem(key);
+      } catch (error) {
+        raw = null;
+      }
+      if (raw === null || raw === undefined || raw === "") {
+        return { hadValue: false, value: null };
+      }
+      if (isLocal) {
+        return { hadValue: true, value: parseStoredJSON(raw, null, key) };
+      }
+      try {
+        return { hadValue: true, value: JSON.parse(raw) };
+      } catch (error) {
+        recordQuarantine("session:" + key, "malformed JSON", error && error.message);
+        try {
+          area.removeItem(key);
+        } catch (removeError) {}
+        sessionChangedKeys.push(key);
+        return { hadValue: false, value: null };
+      }
+    };
+
+    var noteParseCorruption = function (key, isLocal) {
+      if (isLocal) {
+        changedKeys.push(key);
+        if (key.indexOf(STORE_CHUNK_PREFIX) === 0) {
+          quarantineStoredKey(STORE_META_KEY, "corrupt catalogue chunk");
+          changedKeys.push(STORE_META_KEY);
+        }
+      } else {
+        sessionChangedKeys.push(key);
+      }
+    };
+
+    var scrubShopperList = function (area, key, isLocal, targetList) {
+      var read = readAreaValue(area, key, isLocal);
+      if (!read.hadValue) return;
+      if (read.value === null) {
+        noteParseCorruption(key, isLocal);
+        return;
+      }
+      if (!Array.isArray(read.value)) {
+        removeAreaKey(area, key, isLocal, "invalid shopper list");
+        targetList.push(key);
+        return;
+      }
+      var kept = [];
+      var dirty = false;
+      read.value.forEach(function (item) {
+        var clean = sanitizeShopperItem(item, blockState);
+        if (!clean) {
+          dirty = true;
+          purged.push({
+            id: rowIdOf(item),
+            title: rowTitleOf(item),
+            source: key,
+            reason: "removed/unverified cart or wishlist item",
+          });
+          return;
+        }
+        if (JSON.stringify(clean) !== JSON.stringify(item)) dirty = true;
+        kept.push(clean);
+      });
+      if (dirty) {
+        try {
+          area.setItem(key, JSON.stringify(kept));
+        } catch (error) {}
+        targetList.push(key);
+      }
+    };
+
+    var scrubRecycleBinKey = function (area, key, isLocal, targetList) {
+      var read = readAreaValue(area, key, isLocal);
+      if (!read.hadValue) return;
+      if (read.value === null) {
+        noteParseCorruption(key, isLocal);
+        return;
+      }
+      if (!Array.isArray(read.value)) {
+        removeAreaKey(area, key, isLocal, "invalid recycle bin");
+        targetList.push(key);
+        return;
+      }
+      var kept = [];
+      var dirty = false;
+      read.value.forEach(function (entry) {
+        if (!isPlainProduct(entry) || !isPlainProduct(entry.product)) {
+          dirty = true;
+          purged.push({
+            id: rowIdOf(entry),
+            title: rowTitleOf(entry),
+            source: key,
+            reason: "malformed recycle-bin entry",
+          });
+          return;
+        }
+        /* Binned rows are checked against permanent-purge + dummy registries
+           only (their own bin id must not reject the valid stored copy). */
+        if (badRowReason(entry.product, key, binCheckState)) {
+          dirty = true;
+          return;
+        }
+        var clean = sanitize(entry.product);
+        if (!clean) {
+          dirty = true;
+          return;
+        }
+        var next = Object.assign({}, entry, {
+          id: String(clean.id),
+          product: clean,
+        });
+        if (JSON.stringify(next) !== JSON.stringify(entry)) dirty = true;
+        kept.push(next);
+      });
+      if (dirty) {
+        try {
+          area.setItem(key, JSON.stringify(kept));
+        } catch (error) {}
+        targetList.push(key);
+      }
+    };
+
+    var scrubCatalogueKey = function (area, key, isLocal, targetList) {
+      var read = readAreaValue(area, key, isLocal);
+      if (!read.hadValue) return;
+      if (read.value === null) {
+        noteParseCorruption(key, isLocal);
+        return;
+      }
+      var parsed = read.value;
+      var source = key;
+
+      if (key === STORE_META_KEY) {
+        if (
+          !isPlainProduct(parsed) ||
+          parsed.chunked !== true ||
+          !parsed.generation ||
+          !isFinite(Number(parsed.chunkCount)) ||
+          Number(parsed.chunkCount) < 0
+        ) {
+          removeAreaKey(area, key, isLocal, "invalid store metadata");
+          targetList.push(key);
+        }
+        return;
+      }
+
+      var rows = unwrapProductRows(parsed);
+      if (rows) {
+        var result = scrubRows(rows, source);
+        var dirty = result.dirty || !Array.isArray(parsed);
+        var next = parsed;
+        if (Array.isArray(parsed)) {
+          next = result.rows;
+        } else if (dirty) {
+          next = Object.assign({}, parsed, { products: result.rows });
+        }
+        if (
+          isPlainProduct(next) &&
+          Array.isArray(next.members)
+        ) {
+          var presentTitles = {};
+          result.rows.forEach(function (row) {
+            var titleKey = normalizeTitle(row.title);
+            if (titleKey) presentTitles[titleKey] = true;
+          });
+          var keptMembers = next.members.filter(function (title) {
+            return !!presentTitles[normalizeTitle(title)];
+          });
+          if (keptMembers.length !== next.members.length) {
+            next = Object.assign({}, next, { members: keptMembers });
+            dirty = true;
+          }
+        }
+        if (dirty) {
+          try {
+            if (key.indexOf(STORE_CHUNK_PREFIX) === 0 && result.rows.length === 0) {
+              area.removeItem(key);
+            } else {
+              area.setItem(key, JSON.stringify(next));
+            }
+          } catch (writeError) {}
+          targetList.push(key);
+        }
+        return;
+      }
+
+      /* A single product-shaped cache record under a legacy key. */
+      if (
+        isPlainProduct(parsed) &&
+        (parsed.id !== undefined ||
+          parsed.title !== undefined ||
+          parsed.name !== undefined ||
+          parsed.image !== undefined)
+      ) {
+        if (badRowReason(parsed, source, blockState)) {
+          removeAreaKey(area, key, isLocal, "unverified product cache record");
+          targetList.push(key);
+          return;
+        }
+        var clean = sanitize(parsed);
+        if (!clean) {
+          removeAreaKey(area, key, isLocal, "unverified product cache record");
+          targetList.push(key);
+          return;
+        }
+        if (JSON.stringify(clean) !== JSON.stringify(parsed)) {
+          try {
+            area.setItem(key, JSON.stringify(clean));
+          } catch (error) {}
+          targetList.push(key);
+        }
+        return;
+      }
+
+      /* Valid JSON with an unrecognisable catalogue shape: quarantine it. */
+      removeAreaKey(area, key, isLocal, "invalid catalogue wrapper");
+      targetList.push(key);
+    };
+
+    var localKeys = [];
+    try {
+      for (var k = 0; k < localStorage.length; k++) {
+        var keyName = localStorage.key(k);
+        if (
+          keyName &&
+          keyName !== PURITY_GUARD_KEY &&
+          keyName !== QUARANTINE_LOG_KEY
+        ) {
+          localKeys.push(keyName);
+        }
+      }
+    } catch (error) {
+      return { purged: purged, changedKeys: changedKeys, sessionChangedKeys: sessionChangedKeys };
+    }
+
+    localKeys.forEach(function (key) {
+      if (key === RECYCLE_BIN_STORAGE_KEY) {
+        scrubRecycleBinKey(localStorage, key, true, changedKeys);
+        return;
+      }
+      if (key === "lurei_cart" || key === "lurei_wishlist") {
+        scrubShopperList(localStorage, key, true, changedKeys);
+        return;
+      }
+      if (!isPurityScannableKey(key)) return;
+      scrubCatalogueKey(localStorage, key, true, changedKeys);
+    });
+
+    /* Tab-scoped catalogue snapshots (sessionStorage) are scrubbed with the
+       same rules; non-catalogue session flags/tokens are never touched. */
+    try {
+      if (typeof sessionStorage !== "undefined" && sessionStorage) {
+        var sessionKeys = [];
+        for (var s = 0; s < sessionStorage.length; s++) {
+          var sessionKey = sessionStorage.key(s);
+          if (sessionKey && isCatalogueStorageKey(sessionKey)) {
+            sessionKeys.push(sessionKey);
+          }
+        }
+        sessionKeys.forEach(function (key) {
+          scrubCatalogueKey(sessionStorage, key, false, sessionChangedKeys);
+        });
+      }
+    } catch (error) {}
+
+    /* Chunked store: keep the meta productCount in sync after scrubbing. */
+    var touchedChunks = changedKeys.some(function (key) {
+      return key.indexOf(STORE_CHUNK_PREFIX) === 0;
+    });
+    var metaStillPresent = readFlag(STORE_META_KEY) !== null;
+    if (touchedChunks && metaStillPresent) {
+      var meta = readStoreMeta();
+      if (meta) {
+        var total = 0;
+        var count = Math.floor(Number(meta.chunkCount) || 0);
+        for (var c = 0; c < count; c++) {
+          var chunk = parseStoredJSON(readFlag(chunkKeyFor(meta.generation, c)), null);
+          var chunkRows = unwrapProductRows(chunk);
+          if (chunkRows) total += chunkRows.length;
+        }
+        meta.productCount = total;
+        writeFlag(STORE_META_KEY, JSON.stringify(meta));
+        changedKeys.push(STORE_META_KEY);
+      }
+    }
+
+    if (purgeEntries.length) addToPurgeRegistry(purgeEntries);
+    return {
+      purged: purged,
+      changedKeys: changedKeys,
+      sessionChangedKeys: sessionChangedKeys,
+    };
+  };
+
+  var scrubIndexedDbPurity = function () {
+    var purgeState = null;
+    try {
+      purgeState = makePurgeState();
+    } catch (error) {
+      purgeState = { ids: {}, titles: {}, dummyTitles: {} };
+    }
+    return readCatalogueDb()
+      .then(function (record) {
+        if (!record || typeof record !== "object" || !record.payload) return false;
+        var rawRows = unwrapProductRows(record.payload);
+        var clean = sanitizeMirrorPayload(record.payload);
+        var dirty = !clean || !rawRows;
+        if (!dirty) {
+          var rawRemoved = isPlainProduct(record.payload)
+            ? normalizeRemovedList(record.payload.removed)
+            : [];
+          if (
+            JSON.stringify(clean.products) !== JSON.stringify(rawRows) ||
+            JSON.stringify(clean.removed) !== JSON.stringify(rawRemoved)
+          ) {
+            dirty = true;
+          }
+        }
+        if (!dirty) return false;
+        if (!clean) clean = { version: STORE_VERSION, products: [], removed: [] };
+        return writeCatalogueDb(clean, Number(record.updatedAt) || Date.now())
+          .then(function () { return true; });
+      })
+      .then(function (masterScrubbed) {
+        return readBinMirrorDb().then(function (entries) {
+          if (!Array.isArray(entries) || !entries.length) return masterScrubbed;
+          var kept = [];
+          var binDirty = false;
+          entries.forEach(function (entry) {
+            if (!isPlainProduct(entry) || !isPlainProduct(entry.product)) {
+              binDirty = true;
+              return;
+            }
+            var product = entry.product;
+            var idKey = product.id === null || product.id === undefined ? "" : String(product.id);
+            var titleKey = normalizeTitle(product.title);
+            if (
+              isDummyItem(product) ||
+              (idKey && purgeState.ids[idKey]) ||
+              (titleKey && purgeState.titles[titleKey])
+            ) {
+              binDirty = true;
+              return;
+            }
+            var cleanProduct = sanitize(product);
+            if (!cleanProduct) {
+              binDirty = true;
+              return;
+            }
+            var next = Object.assign({}, entry, {
+              id: String(cleanProduct.id),
+              product: cleanProduct,
+            });
+            if (JSON.stringify(next) !== JSON.stringify(entry)) binDirty = true;
+            kept.push(next);
+          });
+          if (!binDirty) return masterScrubbed;
+          return writeBinMirrorDb(kept).then(function () { return true; });
+        });
+      })
+      .catch(function () {
+        return false;
+      });
+  };
+
+  /* Stale service workers / cache storage from older builds could replay a
+     pre-purge catalogue or old image probes. Unregister them on boot. */
+  var scrubServiceWorkers = function () {
+    var jobs = [];
+    try {
+      if (
+        typeof navigator !== "undefined" &&
+        navigator.serviceWorker &&
+        typeof navigator.serviceWorker.getRegistrations === "function"
+      ) {
+        jobs.push(
+          navigator.serviceWorker
+            .getRegistrations()
+            .then(function (registrations) {
+              return Promise.all(
+                (registrations || []).map(function (registration) {
+                  try {
+                    return registration.unregister();
+                  } catch (error) {
+                    return Promise.resolve(false);
+                  }
+                })
+              );
+            })
+            .catch(function () { return false; })
+        );
+      }
+    } catch (error) {}
+    try {
+      if (typeof caches !== "undefined" && caches && typeof caches.keys === "function") {
+        jobs.push(
+          caches
+            .keys()
+            .then(function (keys) {
+              return Promise.all(
+                (keys || []).map(function (key) {
+                  try {
+                    return caches.delete(key);
+                  } catch (error) {
+                    return Promise.resolve(false);
+                  }
+                })
+              );
+            })
+            .catch(function () { return false; })
+        );
+      }
+    } catch (error) {}
+    if (!jobs.length) return Promise.resolve(false);
+    return Promise.all(jobs).catch(function () { return false; });
+  };
+
+  /* Runs on EVERY boot (not version-gated): the allowlist + purge state is
+     applied to localStorage, sessionStorage, the recycle bin, cart/wishlist
+     and the IndexedDB mirrors, so nothing purged or unverified survives an
+     idle period or reload. */
+  var runCatalogPurityGuard = function () {
+    var report = {
+      ran: false,
+      purged: [],
+      changedKeys: [],
+      sessionChangedKeys: [],
+      mirrorScrubbed: false,
+      serviceWorkersScrubbed: false,
+    };
+    var scrub = scrubLocalCatalogueStorage();
+    var activeTouched = scrub.changedKeys.some(function (key) {
+      return (
+        key === MASTER_STORAGE_KEY ||
+        key === STORE_META_KEY ||
+        key.indexOf(STORE_CHUNK_PREFIX) === 0 ||
+        key.indexOf("lurei_products") === 0
+      );
+    });
+    if (activeTouched) {
+      try {
+        var cleanStore = readStore();
+        if (cleanStore.products.length || !cleanStore.removed.length) {
+          writeStore(cleanStore);
+        }
+      } catch (error) {}
+    }
+    writeFlag(PURITY_GUARD_KEY, String(PURITY_GUARD_VERSION));
+    report.ran = true;
+    report.purged = scrub.purged;
+    report.changedKeys = scrub.changedKeys;
+    report.sessionChangedKeys = scrub.sessionChangedKeys || [];
+    lastPurityReport = report;
+
+    try {
+      var idbJob = scrubIndexedDbPurity();
+      if (idbJob && typeof idbJob.then === "function") {
+        idbJob.then(function (scrubbed) {
+          report.mirrorScrubbed = !!scrubbed;
+        }).catch(function () {});
+      }
+      var swJob = scrubServiceWorkers();
+      if (swJob && typeof swJob.then === "function") {
+        swJob.then(function () {
+          report.serviceWorkersScrubbed = true;
+        }).catch(function () {});
+      }
+    } catch (error) {}
+
+    if (scrub.purged.length) {
+      try {
+        console.warn(
+          "[Catalogue] purity guard removed " +
+            scrub.purged.length +
+            " non-allowlisted / purged / dummy row(s):",
+          scrub.purged
+        );
+      } catch (error) {}
+    }
+    return report;
+  };
+
+  /* Expose the guard after its definitions: the window.LureiCatalogue object
+     literal above runs before these var assignments, so attaching here keeps
+     the public API functional instead of capturing undefined values. */
+  if (window.LureiCatalogue) {
+    window.LureiCatalogue.runPurityGuard = runCatalogPurityGuard;
+    window.LureiCatalogue.purityReport = function () { return lastPurityReport; };
+    window.LureiCatalogue.purityGuardKey = PURITY_GUARD_KEY;
+    window.LureiCatalogue.purityGuardVersion = PURITY_GUARD_VERSION;
+  }
+
   /* FIRST-PAINT VAULT SEED. On a fresh deployment, a brand-new browser or
      after a full storage reset, the "lurei_verified_products" key does not
      exist yet — which used to leave the storefront and the collections grid
@@ -4202,6 +5262,12 @@
     return seeded;
   };
 
+  /* Run the versioned purity guard BEFORE seeding/recovery so stale junk
+     rows are scrubbed from every persisted catalogue layer on boot. */
+  try {
+    runCatalogPurityGuard();
+  } catch (guardError) {}
+
   /* Seed the vault before the wipe-guard reads it, so even the very first
      save of this session is protected by the already-locked owner
      inventory. */
@@ -4217,6 +5283,9 @@
   } catch (error) {}
 
   try {
+    /* Scrub stale IndexedDB master/bin mirrors once per boot alongside the
+       localStorage guard; the recovery sweep still filters every row on read. */
+    try { scrubIndexedDbPurity(); } catch (idbGuardError) {}
     var earlyRecovery = recoverFromAllStorage();
     Promise.resolve(earlyRecovery).then(function () {
       /* Any pending debounced mirror write is flushed right away so the
@@ -6091,86 +7160,17 @@ var onGridClick = function (event) {
   const $ = (selector, scope = document) => scope.querySelector(selector);
 
   /* ------------------------------------------------------------------ *
-   * Product image resolution - single source of truth
+   * Product image resolution - single allowlisted source
    *
-   * Every product image lives in exactly one of the two real folders. Values
-   * arrive from the built-in catalogue, the admin editor or a sheet import,
-   * and older builds stored paths under an assets/images/products/ folder
-   * that never existed - so resolution returns an ordered candidate list and
-   * lets the browser pick the first file that actually loads.
+   * Every storefront photo must resolve to one of the canonical files under
+   * assets/products/ that belongs to a verified catalogue row. Unknown paths,
+   * dead folders, remote URLs and data URLs are rejected up front instead of
+   * probing extensions or retrying arbitrary locations.
    * ------------------------------------------------------------------ */
-  const PRODUCT_IMAGE_DIR = "./assets/products/";
-  const PRODUCT_IMAGE_DIR_ALT = "./assets/products/";
-
-  /** "Aura Golden Stud" -> "aura-golden-stud" */
-  const slugifyProductName = (name) =>
-    String(name ?? "")
-      .toLowerCase()
-      .trim()
-      .replace(/\s+/g, "-");
-
-  const isRemoteImage = (value) => /^(https?:|data:|\/\/)/i.test(value);
-
-  /** Section-scope mirror of the storage validator: a data URL from a cached
-      product or Sheets row is only usable when its payload is structurally
-      complete; truncated cell-cap poison is dropped so resolution can move on
-      to a real cached/remote photo instead of painting a broken image. */
-  const isValidSectionDataUrl = (value) => {
-    const api = window.LureiCatalogue;
-    if (api && typeof api.isValidImageDataUrl === "function") {
-      return api.isValidImageDataUrl(value);
-    }
-    return /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*;base64,[A-Za-z0-9+/]+={0,2}$/i.test(
-      value
-    );
-  };
-
-  /** Filename with any folder, query or hash stripped: ".../a b.jpg?x" -> "a b.jpg" */
-  const imageFileName = (value) =>
-    String(value || "").replace(/^\.\//, "").split(/[?#]/)[0].split("/").pop() || "";
-
-  /**
-   * Ordered candidate paths for a product image, extension stripped so
-   * wireImage() can probe .jpg/.png/.jpeg. Remote uploads pass through as-is.
-   */
-  const productImageCandidates = (value, name) => {
-    const raw = typeof value === "string" ? value.trim() : "";
-    if (raw && /^data:/i.test(raw)) {
-      /* Truncated / malformed data URLs are never valid candidates; let
-         resolution move on to a real cached photo or the initials mark. */
-      if (!/^data:image\//i.test(raw)) return [];
-      if (raw.indexOf(";base64,") !== -1 && !isValidSectionDataUrl(raw)) return [];
-      return [raw];
-    }
-    if (raw && isRemoteImage(raw)) return [raw];
-
-    let file = raw ? imageFileName(raw) : "";
-    /* No usable filename - rebuild from the product name. */
-    if (!file) {
-      const slug = slugifyProductName(name);
-      file = slug ? `${slug}.jpg` : "";
-    } else if (!/\.[a-z0-9]+$/i.test(file)) {
-      file = `${slugifyProductName(file)}.jpg`;
-    }
-    if (!file) return [];
-
-    /* Honour the folder the value already names so its own candidates are not
-       pushed behind the other folder, then offer that folder as a fallback. */
-    const dir = /new[\s_]*product/i.test(raw) ? PRODUCT_IMAGE_DIR_ALT : PRODUCT_IMAGE_DIR;
-    const other = dir === PRODUCT_IMAGE_DIR ? PRODUCT_IMAGE_DIR_ALT : PRODUCT_IMAGE_DIR;
-    const candidates = [dir + file, other + file];
-
-    /* A stored filename can drift from the file on disk in case or spacing
-       ("Garnet Glare Drops.jpg" vs garnet-glare-drops.jpg), so also offer the
-       name slug. wireImage() dedupes, so this adds no requests in the
-       common case where the stored name already matches. */
-    const slug = slugifyProductName(name);
-    if (slug && file.toLowerCase() !== `${slug}.jpg`) {
-      candidates.push(dir + `${slug}.jpg`, other + `${slug}.jpg`);
-    }
-
-    return candidates;
-  };
+  const resolveCanonicalImage = (value) =>
+    typeof canonicalVerifiedImage === "function"
+      ? canonicalVerifiedImage(value)
+      : "";
 
   const toNumber = (value) => {
     if (value === null || value === undefined || value === "") return null;
@@ -6370,27 +7370,30 @@ const isSoldOut = (product) => !!product && product.outOfStock === true;
 /** Only ever called with a positive count; 0 and unset render no badge at all. */
 const stockLabelFor = (count) => `STOCK ${count} LEFT`;
 
-/** Normalise unstructured sheet rows into consistent product objects. */
+  /** Normalise unstructured sheet/wrapper rows into verified product objects.
+   *  Anything that cannot be resolved to the 50-row allowlist is dropped before
+   *  rendering, and no name-slug image probing or extension retries occur. */
   const normalizeProducts = (payload) => {
-    if (!Array.isArray(payload)) return [];
     const api = window.LureiCatalogue || {};
-    const sanitizeOne = (value) => {
-      if (typeof api.sanitizeImage === "function") return api.sanitizeImage(value);
-      if (typeof value !== "string") return "";
-      const trimmed = value.trim();
-      if (!trimmed) return "";
-      if (/^data:/i.test(trimmed)) {
-        if (!/^data:image\//i.test(trimmed)) return "";
-        if (trimmed.indexOf(";base64,") !== -1 && !isValidSectionDataUrl(trimmed)) {
-          return "";
-        }
-        return trimmed;
+    let rows = [];
+    if (Array.isArray(payload)) rows = payload;
+    else if (
+      payload &&
+      typeof payload === "object" &&
+      Array.isArray(payload.products)
+    ) {
+      rows = payload.products;
+    }
+    if (!rows.length) return [];
+
+    const pick = (...values) => {
+      for (let i = 0; i < values.length; i++) {
+        const value = values[i];
+        if (value !== null && value !== undefined && value !== "") return value;
       }
-      if (isRemoteImage(trimmed)) return trimmed;
-      const relative = trimmed.replace(/^\.\//, "");
-      if (relative.indexOf("assets/images/products/") === 0) return "";
-      return relative;
+      return null;
     };
+
     let activeRemoved = [];
     try {
       const rawStore =
@@ -6404,117 +7407,107 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     const seenIds = {};
     const seenTitles = {};
 
-    payload.forEach((row) => {
+    rows.forEach((row) => {
       if (!row || typeof row !== "object" || Array.isArray(row)) return;
 
-      /* Accepts both the legacy lowercase spellings and the canonical
-         Title Case headers of the "Products" tab that admin publishes
-         mirror into (Product ID / Title / Price / Category / Image /
-         Description / Date Added / Images), so a Sheets round-trip restores
-         the full record instead of dropping id, type, gallery or category. */
-      const rawTitle = row.title ?? row.name ?? row["Product Name"] ?? row["Title"];
-      const title = rawTitle === null || rawTitle === undefined
-        ? ""
-        : String(rawTitle).trim();
-      const price = toNumber(row.price ?? row.Price ?? row["Price (AED)"]);
-      if (!title || price === null || price <= 0) return;
-
-      const rawPrimary =
-        row.image ?? row.img ?? row.image_url ?? row["Image URL"] ?? row["Image"] ?? null;
-      let image = "";
+      /* Accept both legacy lowercase spellings and the canonical Title Case
+         headers from the "Products" tab (Product ID / Title / Price /
+         Category / Image / Description / Date Added / Images). */
+      const rawTitle = pick(row.title, row.name, row["Product Name"], row["Title"]);
+      const title = rawTitle === null ? "" : String(rawTitle).trim();
+      const rawPrimary = pick(
+        row.image,
+        row.img,
+        row.image_url,
+        row["Image URL"],
+        row["Image"]
+      );
+      let primaryValue = rawPrimary;
       if (Array.isArray(rawPrimary)) {
-        for (let i = 0; i < rawPrimary.length && !image; i++) {
-          image = sanitizeOne(rawPrimary[i]);
-        }
-      } else {
-        image = sanitizeOne(rawPrimary);
+        primaryValue =
+          rawPrimary.find((entry) => typeof entry === "string" && entry.trim()) || "";
       }
+      let image = typeof primaryValue === "string" ? primaryValue.trim() : "";
 
-      /* Gallery from the canonical Images column (" | "-joined) and any
-         legacy array/string spellings. Each entry goes through the shared
-         complete-image validator so a cell-cap-truncated Base64 payload is
-         dropped rather than painted as broken-image poison. */
-      const images = [];
-      const addImage = (value) => {
-        const clean = sanitizeOne(value);
-        if (clean && images.indexOf(clean) === -1) images.push(clean);
-      };
+      const gallery = [];
       const addGallery = (value) => {
         if (Array.isArray(value)) {
           value.forEach(addGallery);
           return;
         }
         if (typeof value !== "string") return;
-        const text = value.trim();
-        if (!text) return;
-        if (text.indexOf("|") !== -1) {
-          text.split(/\s*\|\s*/).forEach(addImage);
-        } else {
-          addImage(text);
-        }
+        value.split(/\s*\|\s*/).forEach((part) => {
+          const entry = part.trim();
+          if (entry && gallery.indexOf(entry) === -1) gallery.push(entry);
+        });
       };
       addGallery(row.images);
       addGallery(row.Images);
       addGallery(row.gallery);
       addGallery(row.Gallery);
-
-      let derivedImage = "";
+      if (!image && gallery.length) image = gallery[0];
       if (image) {
-        const rest = images.filter((src) => src !== image);
-        images.length = 0;
-        images.push(image);
-        rest.forEach((src) => images.push(src));
-      } else if (images.length) {
-        image = images[0];
-      } else {
-        /* No stored photo: probe the product's own slug files before ever
-           showing an initials placeholder. Never a shared fallback photo. */
-        const derived = productImageCandidates("", title).filter(
-          (candidate) => !isRemoteImage(candidate)
-        );
-        derivedImage = sanitizeOne(derived[0] || "");
+        const existing = gallery.indexOf(image);
+        if (existing !== -1) gallery.splice(existing, 1);
+        gallery.unshift(image);
       }
 
-      const id = row.id ?? row.ID ?? row.product_id ?? row["Product ID"] ?? row["ID"];
-      const category = row.category ?? row.filter ?? row["Category"] ?? null;
-      const type = row.type ?? row.kind ?? row["Type"] ?? null;
-      const description = row.description ?? row.Description ?? row.desc ?? null;
-      const rawOutOfStock = row.outOfStock ?? row["Out Of Stock"];
-      const outOfStock =
-        rawOutOfStock === true || /^true$/i.test(String(rawOutOfStock || "").trim());
-      const product = {
-        id: id,
+      const rawStock = pick(
+        row.stockCount,
+        row.stock,
+        row.Stock,
+        row["Stock Count"],
+        row["Stock"],
+        row.quantity,
+        row.Quantity
+      );
+      const rawOutOfStock = pick(
+        row.outOfStock,
+        row["Out Of Stock"],
+        row["Out of Stock"],
+        row.OutOfStock,
+        row.out_of_stock
+      );
+      const normalized = {
+        id: pick(row.id, row.ID, row.product_id, row["Product ID"], row["ID"]),
         title: title,
-        price: price,
-        category: category,
-        type: type,
-        image: image || derivedImage,
-        images: images.slice(),
-        fallbackImage: sanitizeOne(row.fallback_image ?? row.fallbackImage ?? ""),
-        description: description,
-        badge: row.badge ?? row.tag ?? row.Badge ?? null,
-        /* Kept as a whole number of pieces, or null when the source sheet has
-           no count at all - see stockOf() for why null must not become 0. */
-        stock: stockOf(
-          row.stockCount ?? row.stock ?? row.Stock ?? row["Stock Count"] ?? row.quantity
+        price: pick(row.price, row.Price, row["Price (AED)"], row["Price"]),
+        category: pick(row.category, row.filter, row["Category"]),
+        type: pick(row.type, row.kind, row["Type"]),
+        image: image,
+        images: gallery,
+        description: pick(
+          row.description,
+          row.Description,
+          row.desc,
+          row["Description"]
         ),
-        outOfStock: outOfStock,
-        /* Storage/creation stamp travels with the row when the sheet
-           provides one, so a synced product never loses its exact
-           "when was this stored?" answer. */
-        dateAdded:
-          row.dateAdded ?? row.Added ?? row.added ?? row["Date Added"] ?? null,
+        badge: pick(row.badge, row.tag, row.Badge, row["Badge"]),
+        stock: rawStock === null ? null : rawStock,
+        outOfStock:
+          rawOutOfStock === true ||
+          /^true$/i.test(String(rawOutOfStock || "").trim()),
+        dateAdded: pick(
+          row.dateAdded,
+          row.Added,
+          row.added,
+          row["Date Added"],
+          row.date_added
+        ),
       };
 
-      /* Purity checks see only real stored photos, not the slug fallback, so
-         bare-category / initials junk rows are still caught before healing. */
-      const checkProduct = Object.assign({}, row, product, {
-        title: product.title,
-        description: product.description,
+      /* Purity checks run on the raw row before the allowlist sanitizer locks
+         identity, so junk/test rows are rejected on their own merits. */
+      const checkProduct = Object.assign({}, row, normalized, {
+        title: normalized.title,
+        description: normalized.description,
         image: image,
-        images: product.images,
+        images: gallery.slice(),
       });
-      if (typeof api.dummyReasonFor === "function" && api.dummyReasonFor(checkProduct)) {
+      if (
+        typeof api.dummyReasonFor === "function" &&
+        api.dummyReasonFor(checkProduct)
+      ) {
         return;
       }
       if (
@@ -6534,12 +7527,15 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
       ) {
         return;
       }
+      if (typeof api.sanitizeProduct !== "function") return;
+      const product = api.sanitizeProduct(normalized);
+      if (!product) return;
 
-      const idKey = id === null || id === undefined ? "" : String(id);
-      const titleKey = title.toLowerCase().replace(/\s+/g, " ");
-      if (idKey && seenIds[idKey]) return;
+      const idKey = String(product.id);
+      const titleKey = String(product.title || "").toLowerCase().replace(/\s+/g, " ");
+      if (seenIds[idKey]) return;
       if (titleKey && seenTitles[titleKey]) return;
-      if (idKey) seenIds[idKey] = true;
+      seenIds[idKey] = true;
       if (titleKey) seenTitles[titleKey] = true;
       products.push(product);
     });
@@ -6547,7 +7543,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     return products;
   };
 
-  /* ------------------------------------------------------------------ *
+/* ------------------------------------------------------------------ *
    * 4. Product card rendering (Add to Cart)
    * ------------------------------------------------------------------ */
   const topGrid = $("#products-container");
@@ -6562,7 +7558,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     }
   };
 
-  /** Apex monogram shown when every file extension fails to load. */
+  /** Apex monogram shown when no verified photo can load. */
   const buildPlaceholder = (className, product) => {
     const placeholder = document.createElement("div");
     placeholder.className = className;
@@ -6571,52 +7567,17 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     return placeholder;
   };
 
-  /* Local image resolution:
-   * Every stored photo is collected — the primary cover first (product.image,
-   * then images[0] when the cover field is blank, which is exactly how
-   * admin-added pieces saved through the gallery arrive), then the rest of
-   * the gallery. productImageCandidates() turns local paths into an ordered
-   * list of extension-less paths (its own folder first, then the other real
-   * folder); wireImage() walks that list, trying .jpg -> .png -> .jpeg (and
-   * upper-case variants) at runtime, because the dataset carries no
-   * extension and casing differs on disk.
-   *
-   * The first URL that loads is cached per candidate key so grids, the cart and
-   * the wishlist never re-probe the same file. Each error handler removes
-   * itself before setting the next src, preventing listener stacking. Once
-   * every candidate is exhausted the real aura-golden-stud.jpg is used as a
-   * last resort, and only a genuinely dead fallback drops to the monogram.
-   */
-  const IMAGE_EXTENSIONS = ["jpg", "png", "jpeg", "JPG", "PNG", "JPEG"];
-  const resolvedImages = new Map(); // candidate key -> working URL ("" = dead)
+  /* Single-source image wiring:
+   * every product resolves to exactly one canonical allowlisted file under
+   * assets/products. There are no extension retries, no alternate folder
+   * probes, and no remote or data URLs. A missing file is remembered as dead
+   * for the session and the caller switches straight to its monogram. */
+  const resolvedImages = new Map(); // canonical src -> "" dead
 
-  /* Section-local source sanitizer (the save-path sanitizer lives in the
-     storage closure, so it is re-implemented here with the same rules):
-     remote/data URLs pass verbatim, the dead assets/images/products/ folder
-     is dropped, and in-tree paths are normalised onto their file name so
-     the candidate builder can re-anchor them to the real folder. */
-  const IMAGE_DEAD_FOLDER = "assets/images/products/";
-  const sanitizeImageSource = (value) => {
-    if (typeof value !== "string") return "";
-    const trimmed = value.trim();
-    if (!trimmed) return "";
-    if (/^data:/i.test(trimmed)) {
-      if (!/^data:image\//i.test(trimmed)) return "";
-      if (trimmed.indexOf(";base64,") !== -1 && !isValidSectionDataUrl(trimmed)) {
-        return "";
-      }
-      return trimmed;
-    }
-    if (isRemoteImage(trimmed)) return trimmed;
-    const relative = trimmed.replace(/^\.\//, "");
-    if (relative.indexOf(IMAGE_DEAD_FOLDER) === 0) return "";
-    return relative;
-  };
+  const sanitizeImageSource = (value) => resolveCanonicalImage(value);
 
-  /* Secure primary-photo mapper: returns the first usable stored source for
-   * a product — product.image when present, otherwise images[0]. Used by
-   * every render path that needs a single cover (cards, cart, wishlist, new
-   * rail) so a gallery-only record can never fall back to a blank space. */
+  /* Primary cover for a product: canonical product.image when valid,
+     otherwise its first verified gallery image. */
   const primaryImageOf = (product) => {
     if (!product) return "";
     const fromCover = sanitizeImageSource(product.image);
@@ -6635,91 +7596,27 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     if (typeof img.__lureiWireCleanup === "function") {
       img.__lureiWireCleanup();
     }
-    const name = (product && (product.title || product.name)) || "";
-
-    /* Every stored photo joins the fallback chain: the primary cover first,
-       then gallery angles. Sources pass through the same rules the save
-       path uses, so dead-folder paths are dropped here and admin uploads /
-       IndexedDB records resolve identically to the built-in dataset. */
     const sources = [];
     const addSource = (value) => {
       const src = sanitizeImageSource(value);
       if (src && sources.indexOf(src) === -1) sources.push(src);
     };
-    addSource(product && product.image);
-    if (product && Array.isArray(product.images)) product.images.forEach(addSource);
-    if (product && Array.isArray(product.fallbackImages)) product.fallbackImages.forEach(addSource);
-    addSource(product && product.fallbackImage);
-
-    /* Uploads from the storefront editor arrive as Base64 data URLs, which are
-       already complete sources and must not go through extension probing.
-       If the source fails to load (network drop, or a truncated Base64 that
-       slipped in before the cell-cap guards), this product falls back to its
-       OWN placeholder — never a shared fallback photo, so one broken row can
-       never paint the same wrong image across the whole grid. */
-    const primary = sources[0] || "";
-    const attempts = [];
-    const seen = {};
-    const pushProbe = (candidate) => {
-      const key = String(candidate).replace(/\.[^.]+$/, "");
-      if (!key || seen["p:" + key]) return;
-      seen["p:" + key] = true;
-      attempts.push({ probe: key });
-    };
-    const pushDirect = (src) => {
-      if (!src || seen["d:" + src]) return;
-      seen["d:" + src] = true;
-      attempts.push({ direct: src });
-    };
-
-    if (primary && isRemoteImage(primary)) {
-      /* Uploaded/remote cover first, then the remaining gallery uploads,
-         then the name-slug probe list as a healing fallback. */
-      sources.filter(isRemoteImage).forEach(pushDirect);
-      productImageCandidates("", name).forEach(pushProbe);
-    } else {
-      /* Probed local paths for the primary cover (own folder, alt folder,
-         title slug), then any uploaded/remote gallery photos verbatim,
-         then the name-slug heal list. */
-      productImageCandidates(primary, name)
-        .filter((candidate) => !isRemoteImage(candidate))
-        .forEach(pushProbe);
-      sources.filter(isRemoteImage).forEach(pushDirect);
-      productImageCandidates("", name).forEach(pushProbe);
+    if (product) {
+      addSource(product.image);
+      if (Array.isArray(product.images)) product.images.forEach(addSource);
     }
 
-    if (!attempts.length) {
-      onExhausted();
+    const src = sources[0] || "";
+    if (!src || resolvedImages.get(src) === "") {
+      if (typeof onExhausted === "function") onExhausted();
       return;
     }
 
-    const attemptKey = (attempt) => (attempt.probe ? attempt.probe : attempt.direct);
-    let index = -1;
-    for (let i = 0; i < attempts.length; i++) {
-      if (!attempts[i].probe) {
-        if (index === -1) index = i;
-        continue;
-      }
-      const cached = resolvedImages.get(attempts[i].probe);
-      if (cached) {
-        img.src = cached;
-        return;
-      }
-      if (cached === undefined && index === -1) index = i;
-    }
-    if (index === -1) {
-      onExhausted();
-      return;
-    }
-
-    let extension = 0;
     let disposed = false;
-
     const removeListeners = () => {
       img.removeEventListener("load", onLoaded);
       img.removeEventListener("error", onFailed);
     };
-
     const cleanup = () => {
       disposed = true;
       removeListeners();
@@ -6729,69 +7626,19 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
 
     const onLoaded = () => {
       if (disposed) return;
-      removeListeners();
-      const attempt = attempts[index];
-      if (attempt && attempt.probe) {
-        resolvedImages.set(attempt.probe, img.currentSrc || img.src);
-      }
-      img.__lureiWireCleanup = null;
-    };
-
-    const startAttempt = (i) => {
-      if (disposed || i < 0 || i >= attempts.length) return;
-      const attempt = attempts[i];
-      if (attempt.direct) extension = 0;
-      removeListeners();
-      img.addEventListener("load", onLoaded, { once: true });
-      img.addEventListener("error", onFailed);
-      if (attempt.direct) {
-        img.src = attempt.direct;
-      } else {
-        img.src = `${attempt.probe}.${IMAGE_EXTENSIONS[extension]}`;
-      }
+      cleanup();
     };
 
     const onFailed = () => {
       if (disposed) return;
-      removeListeners();
-      const attempt = attempts[index];
-      if (!attempt) {
-        cleanup();
-        onExhausted();
-        return;
-      }
-
-      /* Probed filenames can still heal across extensions; uploaded/remote
-         sources have nothing to probe and die on their first error. */
-      if (attempt.probe && extension < IMAGE_EXTENSIONS.length - 1) {
-        extension++;
-        startAttempt(index);
-        return;
-      }
-
-      /* A probed missing file is remembered as dead. Direct remote/data
-         failures are not cached so a transient network drop can retry. */
-      if (attempt.probe) resolvedImages.set(attempt.probe, "");
-
-      index++;
-      while (
-        index < attempts.length &&
-        attempts[index].probe &&
-        resolvedImages.get(attempts[index].probe) === ""
-      ) {
-        index++;
-      }
-      if (index < attempts.length) {
-        extension = 0;
-        startAttempt(index);
-        return;
-      }
-
       cleanup();
-      onExhausted();
+      resolvedImages.set(src, "");
+      if (typeof onExhausted === "function") onExhausted();
     };
 
-    startAttempt(index);
+    img.addEventListener("load", onLoaded, { once: true });
+    img.addEventListener("error", onFailed, { once: true });
+    img.src = src;
   };
 
   const buildCard = (product, index) => {
@@ -7749,8 +8596,37 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     });
   };
 
+  const cleanCatalogueRow = (row) => {
+    const api = window.LureiCatalogue;
+    if (!api || !row || typeof row !== "object" || Array.isArray(row)) return null;
+    if (typeof api.dummyReasonFor === "function" && api.dummyReasonFor(row)) return null;
+    if (typeof api.sanitizeProduct !== "function") return null;
+    const clean = api.sanitizeProduct(row);
+    if (!clean) return null;
+    if (
+      typeof api.isAllowlistedProductId === "function" &&
+      !api.isAllowlistedProductId(clean.id)
+    ) {
+      return null;
+    }
+    return clean;
+  };
+
+  const isJunkCatalogueRow = (row) => !cleanCatalogueRow(row);
+
   const seedCatalogue = (input) => {
-    catalogue = [...input];
+    const rows = [];
+    const seen = {};
+    (Array.isArray(input) ? input : []).forEach((row) => {
+      if (!row || isJunkCatalogueRow(row)) return;
+      const clean = cleanCatalogueRow(row);
+      if (!clean) return;
+      const key = String(clean.id);
+      if (seen[key]) return;
+      seen[key] = true;
+      rows.push(clean);
+    });
+    catalogue = [...rows];
     topVisible = Math.min(CONFIG.PAGE_SIZE, catalogue.length);
     renderTopSellers();
     refreshCollections();
@@ -7764,10 +8640,39 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
    * ------------------------------------------------------------------ */
   const CART_STORAGE_KEY = "lurei_cart";
 
+  const normalizeShopperList = (rawList, includeQuantity = true) => {
+    const api = window.LureiCatalogue;
+    if (!api || typeof api.sanitizeShopperItem !== "function") return [];
+    if (!Array.isArray(rawList)) return [];
+    const out = [];
+    rawList.forEach((item) => {
+      const clean = api.sanitizeShopperItem(item);
+      if (!clean) return;
+      const existing = out.find((row) => String(row.id) === String(clean.id));
+      if (existing) {
+        if (includeQuantity) {
+          existing.quantity += Math.max(1, Math.floor(Number(clean.quantity) || 1));
+        }
+        return;
+      }
+      const row = {
+        id: clean.id,
+        title: clean.title,
+        price: clean.price,
+        image: clean.image,
+      };
+      if (includeQuantity) {
+        row.quantity = Math.max(1, Math.floor(Number(clean.quantity) || 1));
+      }
+      out.push(row);
+    });
+    return out;
+  };
+
   const readCart = () => {
     try {
       const parsed = JSON.parse(localStorage.getItem(CART_STORAGE_KEY) || "[]");
-      return Array.isArray(parsed) ? parsed.filter((item) => item && item.id != null) : [];
+      return normalizeShopperList(parsed);
     } catch {
       return [];
     }
@@ -7776,6 +8681,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
   let cart = readCart(); // [{ id, title, price, image, quantity }]
 
   const saveCart = () => {
+    cart = normalizeShopperList(cart);
     try {
       localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(cart));
     } catch {}
@@ -7909,8 +8815,15 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     return item;
   };
 
-  const addToCart = (id) => {
+  const findVerifiedCartProduct = (id) => {
+    const api = window.LureiCatalogue;
     const product = catalogue.find((p) => String(p.id) === String(id));
+    if (!product || !api || typeof api.sanitizeProduct !== "function") return null;
+    return api.sanitizeProduct(product);
+  };
+
+  const addToCart = (id) => {
+    const product = findVerifiedCartProduct(id);
     if (!product) return;
 
     const existing = cart.find((item) => String(item.id) === String(product.id));
@@ -7921,7 +8834,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
         id: product.id,
         title: product.title,
         price: product.price,
-        image: primaryImageOf(product),
+        image: product.image,
         quantity: 1,
       });
     }
@@ -7936,7 +8849,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
      it reuses the shared cart array, saveCart(), updateBadge() and
      renderCartItems() and never rewrites the cart mechanics themselves. */
   const addToCartQuantity = (id, qty) => {
-    const product = catalogue.find((p) => String(p.id) === String(id));
+    const product = findVerifiedCartProduct(id);
     if (!product) return;
     const amount = Math.max(1, Math.floor(Number(qty) || 1));
 
@@ -7948,7 +8861,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
         id: product.id,
         title: product.title,
         price: product.price,
-        image: primaryImageOf(product),
+        image: product.image,
         quantity: amount,
       });
     }
@@ -9093,7 +10006,7 @@ Thank you!`;
   const readWishlist = () => {
     try {
       const parsed = JSON.parse(localStorage.getItem(WISHLIST_STORAGE_KEY) || "[]");
-      return Array.isArray(parsed) ? parsed : [];
+      return normalizeShopperList(parsed, false);
     } catch {
       return [];
     }
@@ -9102,6 +10015,7 @@ Thank you!`;
   let wishlist = readWishlist();
 
   const saveWishlist = () => {
+    wishlist = normalizeShopperList(wishlist, false);
     try {
       localStorage.setItem(WISHLIST_STORAGE_KEY, JSON.stringify(wishlist));
     } catch {}
@@ -9110,11 +10024,27 @@ Thank you!`;
   const hasWishlist = (id) => wishlist.some((p) => String(p.id) === String(id));
 
   const toggleWishlist = (id, productDetails) => {
-    const index = wishlist.findIndex((p) => String(p.id) === String(id));
+    const api = window.LureiCatalogue;
+    if (!api || typeof api.isAllowlistedProductId !== "function") return;
+    if (!api.isAllowlistedProductId(id)) return;
+    const cleanId = String(id).trim();
+    const index = wishlist.findIndex((p) => String(p.id) === cleanId);
     if (index !== -1) {
       wishlist.splice(index, 1);
     } else if (productDetails) {
-      wishlist.push(productDetails);
+      const clean =
+        typeof api.sanitizeShopperItem === "function"
+          ? api.sanitizeShopperItem(
+              Object.assign({}, productDetails, { id: cleanId })
+            )
+          : null;
+      if (!clean) return;
+      wishlist.push({
+        id: clean.id,
+        title: clean.title,
+        price: clean.price,
+        image: clean.image,
+      });
     }
     saveWishlist();
     syncWishlistHearts();
@@ -9559,49 +10489,48 @@ Thank you!`;
      (only a slug guess, so `images` is empty) can never blank a valid cached
      image/gallery already held on-device. */
   const mergeCatalogueDefaults = (baseList, incomingList) => {
-    const merged = (Array.isArray(baseList) ? baseList : []).slice();
+    const merged = [];
     const byId = {};
     const byTitle = {};
     const titleKey = (value) =>
       String(value || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
-    merged.forEach((product, index) => {
+
+    (Array.isArray(baseList) ? baseList : []).forEach((raw) => {
+      const product = cleanCatalogueRow(raw);
       if (!product) return;
-      if (product.id !== null && product.id !== undefined) {
-        byId[String(product.id)] = index;
-      }
+      const idKey = String(product.id);
+      if (Object.prototype.hasOwnProperty.call(byId, idKey)) return;
+      const index = merged.length;
+      merged.push(product);
+      byId[idKey] = index;
       const key = titleKey(product.title);
       if (key) byTitle[key] = index;
     });
 
-    (Array.isArray(incomingList) ? incomingList : []).forEach((product) => {
+    (Array.isArray(incomingList) ? incomingList : []).forEach((raw) => {
+      const product = cleanCatalogueRow(raw);
       if (!product) return;
-      const idKey =
-        product.id === null || product.id === undefined ? "" : String(product.id);
+      const idKey = String(product.id);
       const key = titleKey(product.title);
-      let index = idKey && idKey in byId ? byId[idKey] : undefined;
-      if (index === undefined && key && key in byTitle) index = byTitle[key];
+      let index = Object.prototype.hasOwnProperty.call(byId, idKey)
+        ? byId[idKey]
+        : undefined;
+      if (index === undefined && key && Object.prototype.hasOwnProperty.call(byTitle, key)) {
+        index = byTitle[key];
+      }
 
       if (index === undefined) {
         index = merged.length;
         merged.push(product);
-        if (idKey) byId[idKey] = index;
-        if (key) byTitle[key] = index;
-        return;
+      } else {
+        const current = merged[index] || {};
+        const next = cleanCatalogueRow(
+          Object.assign({}, current, product, { id: current.id })
+        );
+        if (!next) return;
+        merged[index] = next;
       }
-
-      const current = merged[index] || {};
-      const next = Object.assign({}, current, product);
-      const incomingGallery = Array.isArray(product.images) && product.images.length
-        ? product.images
-        : null;
-      if (!incomingGallery && current.image) {
-        next.image = current.image;
-        if (Array.isArray(current.images) && current.images.length) {
-          next.images = current.images.slice();
-        }
-      }
-      merged[index] = next;
-      if (idKey) byId[idKey] = index;
+      if (!Object.prototype.hasOwnProperty.call(byId, idKey)) byId[idKey] = index;
       if (key) byTitle[key] = index;
     });
     return merged;
@@ -9994,8 +10923,17 @@ Thank you!`;
     const removeAdminPreviewUi = () => {
       try { localStorage.removeItem(ADMIN_PREVIEW_KEY); } catch {}
       try {
+        if (
+          window.LureiBackend &&
+          typeof window.LureiBackend.clearSession === "function"
+        ) {
+          window.LureiBackend.clearSession();
+        }
+      } catch {}
+      try {
         sessionStorage.removeItem("adminLoggedIn");
         sessionStorage.removeItem("lurei_gas_admin_session");
+        sessionStorage.removeItem("lurei_admin_token");
       } catch {}
       /* grantAdminSession() stores the Administrator placeholder as the
          profile, so it has to go too or a stale name would be rebuilt. */
@@ -10066,8 +11004,17 @@ Thank you!`;
       try { localStorage.removeItem(AUTH_STORAGE_KEY); } catch {}
       try { localStorage.removeItem(ADMIN_PREVIEW_KEY); } catch {}
       try {
+        if (
+          window.LureiBackend &&
+          typeof window.LureiBackend.clearSession === "function"
+        ) {
+          window.LureiBackend.clearSession();
+        }
+      } catch {}
+      try {
         sessionStorage.removeItem("adminLoggedIn");
         sessionStorage.removeItem("lurei_gas_admin_session");
+        sessionStorage.removeItem("lurei_admin_token");
       } catch {}
       patchProfile();
       const m = navProfileBtn ? navProfileBtn.querySelector(".nav-profile__menu") : null;
@@ -10093,19 +11040,30 @@ Thank you!`;
       handleAuthenticated({ name: label.charAt(0).toUpperCase() + label.slice(1), email: normalizedEmail });
     };
 
-    /* Raises every flag the dashboard guard accepts, plus the localStorage
-       admin session and navbar profile so the storefront renders the
-       Administrator card with BACK TO DASHBOARD. */
+    /* Raises the storefront preview UI ONLY when the backend already holds a
+       server-validated admin token/session. It never fabricates auth flags. */
     const grantAdminSession = (email) => {
+      const backend = window.LureiBackend;
+      if (!backend || typeof backend.getSession !== "function" || typeof backend.getToken !== "function") {
+        return false;
+      }
+      const token = backend.getToken();
+      const session = token ? backend.getSession() : null;
+      if (!token || !session) return false;
+      const adminEmail = String((session && session.email) || email || "").trim();
       try {
         sessionStorage.setItem("adminLoggedIn", "true");
-        sessionStorage.setItem("lurei_gas_admin_session", JSON.stringify({ role: "admin", email: email }));
+        sessionStorage.setItem(
+          "lurei_gas_admin_session",
+          JSON.stringify({ role: "admin", email: adminEmail })
+        );
         localStorage.setItem(ADMIN_PREVIEW_KEY, "true");
-        const adminUser = { name: "Administrator", email: email, photo: "", role: "admin" };
+        const adminUser = { name: "Administrator", email: adminEmail, photo: "", role: "admin" };
         localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(adminUser));
         currentUser = adminUser;
       } catch {}
       patchProfile();
+      return true;
     };
 
     /* Create-account (mock) */
@@ -10182,30 +11140,38 @@ Thank you!`;
       });
     }
 
-    /* Admin Access form — credential-checked authentication.
-       Only the exact boutique-owner address + password is admitted and taken
-       straight to the dashboard. Anything else gets an alert and stays on
-       the storefront: no session flags, no redirect.
-
-       NOTE: this is a client-side convenience gate, not a security control —
-       the password lives in this file, so anyone reading the source can see
-       it. The dashboard itself re-checks ADMIN_API_KEY server-side (see
-       Code.gs), so a hand-edited flag can reveal the shell but cannot read
-       or write a Sheet. Sign out in admin-dashboard.html drops the flag. */
-    const ADMIN_ACCESS_EMAIL = "lureiaccessories.s925@gmail.com";
-    const ADMIN_ACCESS_PASSWORD = "LuReI123";
+    /* Admin Access form — authenticates against the Apps Script signIn action.
+       No credentials live in client code: the server verifies ADMIN_EMAIL /
+       ADMIN_PASSWORD and returns the runtime admin token, which the storefront
+       only stores after success. Failure leaves the shopper view untouched. */
     if (adminForm) {
-      adminForm.addEventListener("submit", (e) => {
+      adminForm.addEventListener("submit", async (e) => {
         e.preventDefault();
         const email = adminEmail ? adminEmail.value.trim() : "";
-        const pw = adminPw ? adminPw.value.trim() : "";
-        if (email === ADMIN_ACCESS_EMAIL && pw === ADMIN_ACCESS_PASSWORD) {
-          grantAdminSession(email);
+        const pw = adminPw ? adminPw.value : "";
+        if (!email || !pw) {
+          return showLureiToast("Please enter your admin email and password.", "error");
+        }
+        const backend = window.LureiBackend;
+        if (!backend || typeof backend.signIn !== "function") {
+          return showLureiToast("Admin sign-in is unavailable.", "error");
+        }
+        try {
+          const result = await backend.signIn(email, pw);
+          if (!grantAdminSession((result && result.email) || email)) {
+            throw new Error("Admin session could not be established.");
+          }
           closeAuthModal();
           window.location.href = "admin-dashboard.html";
-          return;
+        } catch (error) {
+          try {
+            if (typeof backend.clearSession === "function") backend.clearSession();
+          } catch {}
+          showLureiToast(
+            (error && error.message) || "Invalid Admin Email or Password!",
+            "error"
+          );
         }
-        alert("Invalid Admin Email or Password!");
       });
     }
 
