@@ -31,12 +31,12 @@
       <div style="text-align: center; font-size: 10px; letter-spacing: 1px; color: #888275; margin-bottom: 20px;">OR CONTINUE WITH EMAIL</div>
 
       <!-- Form Inputs -->
-      <form style="display: flex; flex-direction: column; gap: 18px;" onsubmit="event.preventDefault();">
+      <form id="legacyLoginForm" style="display: flex; flex-direction: column; gap: 18px;" novalidate>
         
         <!-- Email Field -->
         <div style="display: flex; flex-direction: column; text-align: left;">
           <label style="font-size: 10px; letter-spacing: 1px; color: #5A554A; margin-bottom: 6px; font-weight: 600;">EMAIL ADDRESS</label>
-          <input type="email" placeholder="you@email.com" style="width: 100%; padding: 12px 16px; border: 1px solid #E5E0D8; border-radius: 8px; background: #FFFFFF; font-size: 13px; color: #1A1815; outline: none; box-sizing: border-box;">
+          <input id="emailInput" type="email" placeholder="you@email.com" style="width: 100%; padding: 12px 16px; border: 1px solid #E5E0D8; border-radius: 8px; background: #FFFFFF; font-size: 13px; color: #1A1815; outline: none; box-sizing: border-box;">
         </div>
 
         <!-- Password Field with Show/Hide Eye Icon -->
@@ -57,15 +57,33 @@
       
       </form>
 
+      <p id="legacyLoginNotice" role="alert" hidden style="margin: 16px 0 0; padding: 12px 14px; border: 1px solid #E5C9A8; border-radius: 8px; background: #FFF7EC; font-size: 12px; line-height: 1.5; color: #6B3F12;">
+        Customer email accounts are not enabled on this page. Please continue as a guest or use the storefront account panel.
+      </p>
+
       <!-- Guest Access -->
       <div style="text-align: center; margin-top: 15px;">
-        <a href="#" style="font-size: 11px; color: #888275; text-decoration: none;" onclick="document.getElementById('loginModal').style.display='none'">Continue as Guest</a>
+        <a href="index.html" style="font-size: 11px; color: #888275; text-decoration: none;">Continue as Guest</a>
       </div>
 
     </div>
   </div>
 
   <script>
+    // Legacy standalone login: fail closed with an explicit notice instead of
+    // pretending to authenticate when no customer-auth endpoint exists.
+    (function () {
+      var form = document.getElementById("legacyLoginForm");
+      var notice = document.getElementById("legacyLoginNotice");
+      var email = document.getElementById("emailInput");
+      if (!form || !notice) return;
+      form.addEventListener("submit", function (event) {
+        event.preventDefault();
+        notice.hidden = false;
+        if (email) email.focus();
+      });
+    })();
+
     // Password Show / Hide Toggle Function
     function togglePass() {
       const input = document.getElementById('passwordInput');

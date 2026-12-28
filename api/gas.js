@@ -51,6 +51,12 @@ const ALLOWED_ACTIONS = new Set([
   "updateDeliveryDate",
   "deleteOrder",
   "archiveOrder",
+  "listArchivedOrders",
+  "deleteArchivedOrder",
+  "recordProductBackup",
+  "listProductBackups",
+  "verifyProduct",
+  "restoreProductBackup",
 ]);
 
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;

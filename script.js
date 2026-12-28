@@ -7,7 +7,9 @@
      script.js            ->  fetch(APPS_SCRIPT_URL)  ->  render product cards
 
    Catalogue behaviour:
-     • The local `products` catalogue renders instantly (mock-first).
+     • The catalogue renders from the local catalogue store, then reconciles
+       with the live Google Sheets response; live load failures surface a
+       persistent error banner with Retry and never fall back to mock data.
      • Both "Top Sellers" and "Collections" sections render the same catalogue.
      • Add to Cart updates the navbar badge and opens the slide-out cart drawer.
      • Proceed to Checkout opens a payment & delivery modal (card / COD).
@@ -408,6 +410,21 @@
     return Object.prototype.hasOwnProperty.call(VERIFIED_BY_ID, key);
   };
 
+  /* Admin-created products are integer ids above the verified range (1..52).
+     Gap ids inside the verified range (41, 47) stay permanently rejected. */
+  const isAdminProductId = function (id) {
+    if (id === null || id === undefined) return false;
+    var key = String(id).trim();
+    if (!/^\d+$/.test(key) || key.length > 12) return false;
+    var num = Number(key);
+    if (!isFinite(num) || Math.floor(num) !== num || num <= 52) return false;
+    return String(num) === key;
+  };
+
+  const isAddressableProductId = function (id) {
+    return isAllowlistedProductId(id) || isAdminProductId(id);
+  };
+
   const verifiedRowById = function (id) {
     if (!isAllowlistedProductId(id)) return null;
     return VERIFIED_BY_ID[String(id).trim()] || null;
@@ -453,6 +470,25 @@
       var row = VERIFIED_BY_IMAGE[normalizeVerifiedLookupKey(candidates[i])];
       if (row) return row;
     }
+    return null;
+  };
+
+  const resolveProductIdentity = function (raw) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+    var hasId = raw.id !== undefined && raw.id !== null && String(raw.id).trim() !== "";
+    if (hasId) {
+      var idKey = String(raw.id).trim();
+      if (!/^\d+$/.test(idKey)) return null;
+      if (Object.prototype.hasOwnProperty.call(VERIFIED_BY_ID, idKey)) {
+        return { kind: "verified", id: idKey, verified: VERIFIED_BY_ID[idKey] };
+      }
+      if (isAdminProductId(idKey)) {
+        return { kind: "admin", id: idKey, verified: null };
+      }
+      return null;
+    }
+    var verified = resolveVerifiedProductRow(raw);
+    if (verified) return { kind: "verified", id: String(verified.id), verified: verified };
     return null;
   };
 
@@ -1024,14 +1060,17 @@
       return Array.isArray(unwrapped.orders) ? unwrapped.orders : [];
     },
 
-    /* The dashboard's isDelivered() treats "delivered" and "completed" as the
-       same state, so the filter has to as well. */
+    /* Confirmed Monthly Report log, read from the server-side "Archived
+       Orders" tab so every device sees the same filed sales. Accepts both the
+       bare-array and enveloped shapes. */
     fetchCompletedOrders: async () => {
-      const orders = await gasBackend.fetchOrders();
-      return orders.filter((o) => {
-        const status = String(o.status || "").toLowerCase();
-        return status === "completed" || status === "delivered";
-      });
+      if (!gasConfigured()) return [];
+      if (!readAdminToken()) throw new Error("Admin sign-in required.");
+      const unwrapped = await gasRequest("listArchivedOrders", null, true);
+      if (Array.isArray(unwrapped)) return unwrapped;
+      if (unwrapped && unwrapped.error) throw new Error(String(unwrapped.error));
+      if (unwrapped && Array.isArray(unwrapped.archivedOrders)) return unwrapped.archivedOrders;
+      return Array.isArray(unwrapped && unwrapped.orders) ? unwrapped.orders : [];
     },
 
     updateOrder: (orderId, status) =>
@@ -1077,11 +1116,12 @@
     },
     deleteCompletedOrder: async (orderId) => {
       const id = String(orderId === undefined || orderId === null ? "" : orderId).trim();
-      if (!id) throw new Error("deleteOrder needs an orderId.");
+      if (!id) throw new Error("deleteCompletedOrder needs an orderId.");
       try {
-        return await gasRequest("deleteOrder", { orderId: id }, true);
+        return await gasRequest("deleteArchivedOrder", { orderId: id }, true);
       } catch (error) {
-        if (/No order with id/i.test(String((error && error.message) || error || ""))) {
+        const message = String((error && error.message) || error || "");
+        if (/No (?:archived )?order with id/i.test(message)) {
           return { ok: true, alreadyGone: true, deletedId: id };
         }
         throw error;
@@ -1128,6 +1168,16 @@
         throw error;
       }
     },
+
+    /* Append-only server backup vault + persistence verification. Every
+       catalogue mutation records a snapshot before touching the live row;
+       verification re-reads the persisted Products row after each write. */
+    recordProductBackup: (snapshot) =>
+      gasRequest("recordProductBackup", { snapshot }, true),
+    listProductBackups: () => gasRequest("listProductBackups", null, true),
+    verifyProduct: (id) => gasRequest("verifyProduct", { id }, true),
+    restoreProductBackup: (snapshotId) =>
+      gasRequest("restoreProductBackup", { snapshotId }, true),
   };
 
   /* Assigned before the catalogue store below, which captures this reference
@@ -1244,6 +1294,12 @@
   var VERIFIED_STORAGE_KEY = "lurei_verified_products";
   var ADMIN_NEW_STORAGE_KEY = "lurei_new_admin_products";
   var RECYCLE_BIN_STORAGE_KEY = "lurei_recycle_bin";
+  /* Immutable backup vault + pending live-sync queue/status. Never pruned,
+     cleared or rewritten by recovery, cleanup, reset or permanent delete. */
+  var BACKUP_VAULT_STORAGE_KEY = "lurei_backup_vault";
+  var SYNC_QUEUE_STORAGE_KEY = "lurei_catalogue_sync_queue";
+  var SYNC_STATUS_STORAGE_KEY = "lurei_catalogue_sync_status";
+  var BACKUP_SCHEMA_VERSION = "1";
   var QUARANTINE_LOG_KEY = "lurei_quarantine_log";
   var QUARANTINE_LOG_LIMIT = 80;
 
@@ -1656,13 +1712,24 @@
     return looksLikeCompleteImageBytes(bytes, payload);
   };
 
+  var SAFE_REMOTE_IMAGE_PATTERN =
+    /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?(?:[\/?#][^\s"'<>]*)?$/i;
+
   var sanitizeImage = function (value) {
     if (typeof value !== "string") return "";
-    /* Only canonical files under assets/products/ that belong to one of the
-       verified catalogue rows survive. Data URLs, remote URLs and unknown or
-       dead-folder paths are rejected outright — the storefront never probes
-       arbitrary or unverified locations. */
-    return canonicalVerifiedImage(value);
+    var text = value.trim();
+    if (!text) return "";
+    /* Canonical verified catalogue paths stay locked; admin-uploaded Base64
+       photos (complete, validated payloads) and plain HTTPS image URLs are
+       accepted for admin-created products. Dead/unknown local paths and
+       inline scripts are always rejected. */
+    var canonical = canonicalVerifiedImage(text);
+    if (canonical) return canonical;
+    if (isValidImageDataUrl(text)) {
+      return text.length <= 2 * 1024 * 1024 ? text : "";
+    }
+    if (text.length <= 2048 && SAFE_REMOTE_IMAGE_PATTERN.test(text)) return text;
+    return "";
   };
 
   /* A product may carry several photos now. Every entry must resolve to the
@@ -1702,13 +1769,76 @@
     return num;
   };
 
+  var CLIENT_STATIC_TYPES = {
+    earring: true, earrings: true, ring: true, rings: true,
+    necklace: true, necklaces: true, bracelet: true, bracelets: true,
+    watch: true, watches: true,
+  };
+  var isAllowedClientProductType = function (value) {
+    var text = String(value === null || value === undefined ? "" : value).trim();
+    if (!text) return false;
+    if (CLIENT_STATIC_TYPES[text.toLowerCase()]) return true;
+    return /^[A-Z0-9][A-Z0-9 _-]{1,39}$/.test(text);
+  };
+  var isAllowedClientProductCategory = function (value, typeText) {
+    var text = String(value === null || value === undefined ? "" : value).trim();
+    if (!text) return true;
+    var key = text.toLowerCase();
+    if (["under-30", "under-50", "under-100", "under-150"].indexOf(key) !== -1) return true;
+    if (typeText && key === String(typeText).trim().toLowerCase()) return true;
+    return isAllowedClientProductType(text);
+  };
+
   var sanitize = function (raw) {
     if (!isPlainProduct(raw)) return null;
-    /* The allowlist is the single source of truth: a record is accepted only
-       when its id resolves to one of the 50 verified rows, or (for legacy
-       rows without an id) its photo resolves to a verified canonical file. */
-    var verified = resolveVerifiedProductRow(raw);
-    if (!verified) return null;
+    /* Verified rows stay locked to the canonical allowlist. Admin-created
+       products (integer id > 52) are validated by schema instead, so their
+       title/copy/photos/edits survive locally and across server sync. */
+    var identity = resolveProductIdentity(raw);
+    if (!identity) return null;
+    var verified = identity.verified;
+
+    var stock = sanitizeCatalogueStock(raw.stock);
+    if (stock === false) return null;
+
+    if (identity.kind === "admin") {
+      var adminTitle = typeof raw.title === "string" ? raw.title.trim() : "";
+      if (!adminTitle || adminTitle.length > 200) return null;
+      var adminPrice = sanitizeCataloguePrice(raw.price);
+      if (adminPrice === null) return null;
+      var adminType = String(raw.type || raw.category || "").trim();
+      if (!isAllowedClientProductType(adminType)) return null;
+      var adminCategory = String(raw.category || "").trim() || adminType;
+      if (!isAllowedClientProductCategory(adminCategory, adminType)) return null;
+      var adminGallery = [];
+      var rawGallery = Array.isArray(raw.images)
+        ? raw.images
+        : typeof raw.images === "string"
+          ? raw.images.split(/\s*\|\s*/)
+          : [];
+      rawGallery.forEach(function (item) {
+        var src = sanitizeImage(item);
+        if (src && adminGallery.indexOf(src) === -1) adminGallery.push(src);
+      });
+      var adminImage = sanitizeImage(raw.image);
+      if (adminImage && adminGallery.indexOf(adminImage) === -1) adminGallery.unshift(adminImage);
+      if (!adminImage) adminImage = adminGallery[0] || "";
+      if (adminImage && adminGallery.indexOf(adminImage) === -1) adminGallery.unshift(adminImage);
+      return {
+        id: identity.id,
+        title: adminTitle,
+        price: adminPrice,
+        category: adminCategory,
+        type: adminType,
+        image: adminImage,
+        images: adminGallery.length ? adminGallery : adminImage ? [adminImage] : [],
+        description: typeof raw.description === "string" ? raw.description.trim() : "",
+        badge: raw.badge ? String(raw.badge).trim() : "",
+        stock: stock,
+        outOfStock: raw.outOfStock === true,
+        dateAdded: normalizeDateAdded(raw.dateAdded),
+      };
+    }
 
     var priceSource =
       raw.price !== undefined && raw.price !== null && raw.price !== ""
@@ -1716,8 +1846,6 @@
         : verified.price;
     var price = sanitizeCataloguePrice(priceSource);
     if (price === null) return null;
-    var stock = sanitizeCatalogueStock(raw.stock);
-    if (stock === false) return null;
 
     /* Identity and copy are locked to the verified allowlist row; only the
        operational metadata below may be edited by an admin. */
@@ -1747,7 +1875,7 @@
       product.price !== null &&
       product.price > 0 &&
       product.price <= MAX_CATALOGUE_PRICE &&
-      isAllowlistedProductId(product.id)
+      isAddressableProductId(product.id)
     );
   };
 
@@ -2090,22 +2218,37 @@
      title/image/price fall back to the verified canonical record. */
   var sanitizeShopperItem = function (item, blockState) {
     if (!isPlainProduct(item)) return null;
-    if (!isAllowlistedProductId(item.id)) return null;
+    if (!isAddressableProductId(item.id)) return null;
     var verified = verifiedRowById(item.id);
-    if (!verified) return null;
     var price = sanitizeCataloguePrice(item.price);
-    if (price === null) price = verified.price;
     var state = blockState || makeBlockState(readStore().removed);
-    var probe = {
-      id: verified.id,
-      title: verified.title,
-      price: price,
-      category: verified.category,
-      type: verified.type,
-      image: verified.image,
-      images: [verified.image],
-      description: verified.description,
-    };
+    var probe;
+    if (verified) {
+      if (price === null) price = verified.price;
+      probe = {
+        id: verified.id,
+        title: verified.title,
+        price: price,
+        category: verified.category,
+        type: verified.type,
+        image: verified.image,
+        images: [verified.image],
+        description: verified.description,
+      };
+    } else {
+      var stored = null;
+      readStore().products.some(function (product) {
+        if (String(product.id) === String(item.id).trim()) {
+          stored = product;
+          return true;
+        }
+        return false;
+      });
+      var adminProduct = sanitize(stored || item);
+      if (!adminProduct || String(adminProduct.id) !== String(item.id).trim()) return null;
+      if (price === null) price = adminProduct.price;
+      probe = adminProduct;
+    }
     if (dummyReasonFor(probe)) return null;
     if (
       blockReasonForProduct(probe, state, {
@@ -2116,9 +2259,9 @@
       return null;
     }
     var out = Object.assign({}, item, {
-      id: verified.id,
-      title: verified.title,
-      image: verified.image,
+      id: String(probe.id),
+      title: probe.title,
+      image: probe.image,
       price: price,
     });
     if (Object.prototype.hasOwnProperty.call(item, "quantity")) {
@@ -3513,6 +3656,11 @@
     /* Quarantine audit trail: records corrupt keys/rows for review and must
        itself survive every scrub untouched. */
     QUARANTINE_LOG_KEY,
+    /* Append-only backup vault, sync queue and sync status must never be
+       scrubbed as catalogue caches. */
+    BACKUP_VAULT_STORAGE_KEY,
+    SYNC_QUEUE_STORAGE_KEY,
+    SYNC_STATUS_STORAGE_KEY,
   ];
   var NON_CATALOGUE_KEY_PATTERN =
     /(^|[_\-.])(cart|wishlist|order|invoice|user|auth|login|session|currency|categor|theme|consent|visit|config|flag|log|search|form|thank)(s)?($|[_\-.0-9])/i;
@@ -4297,11 +4445,11 @@
      touched has no store entry yet, so the patch seeds one — otherwise the
      built-in products would be the only ones that could not be edited. */
   var upsertOverrides = function (id, patch) {
-    if (!isAllowlistedProductId(id)) {
+    if (!isAddressableProductId(id)) {
       return { store: readStore(), added: false, changed: false };
     }
     var store = readStore();
-    var key = String(verifiedRowById(id).id);
+    var key = String(id).trim();
     var safePatch = isPlainProduct(patch) ? patch : {};
     var index = store.products.findIndex(function (p) {
       return String(p.id) === key;
@@ -4312,14 +4460,25 @@
         return String(p.id) === key;
       })[0];
       if (!seed) {
-        var canonical = verifiedRowById(key);
-        if (!canonical) return { store: store, added: false, changed: false };
-        seed = canonical;
+        seed = store.products.filter(function (p) {
+          return String(p.id) === key;
+        })[0];
       }
+      if (!seed) {
+        var canonical = verifiedRowById(key);
+        if (canonical) seed = canonical;
+      }
+      if (!seed) return { store: store, added: false, changed: false };
 
       var created = sanitize({
         id: seed.id,
+        title: seed.title,
         price: seed.price,
+        category: seed.category,
+        type: seed.type,
+        image: seed.image,
+        images: seed.images,
+        description: seed.description,
         badge: seed.badge,
         stock: seed.stock,
         outOfStock: seed.outOfStock,
@@ -4343,7 +4502,9 @@
      id, so a new product that reused a live id would silently overwrite an
      existing piece instead of joining the catalogue. */
   var nextId = function () {
-    var highest = 0;
+    /* Verified catalogue ids run 1..52, so a fresh catalogue always starts
+       admin-created ids at 53 even if defaults have not been loaded yet. */
+    var highest = 52;
 
     var consider = function (value) {
       var num = toNumber(value);
@@ -4374,108 +4535,574 @@
    * ------------------------------------------------------------------ */
 
   /* ------------------------------------------------------------------ *
-   * Google Sheets mirror — admin-added products → "Products" tab
+   * Immutable backup vault + live sync queue
    * ------------------------------------------------------------------ *
-   * Every admin publish saves locally FIRST (master store +
-   * lurei_new_admin_products + the IndexedDB mirror), and is then mirrored
-   * to the configured Apps Script Web App (action "addProduct") so the
-   * piece also lands in the "Products" tab of the boutique spreadsheet.
-   * The mirror is fire-and-forget: a Sheets failure (quota, offline,
-   * unconfigured URL) is logged for the owner but must never surface as a
-   * storefront error or undo the local save — local storage stays the
-   * system of record, Sheets is the durable cloud copy.
+   * Every mutation records a local snapshot FIRST (append-only key
+   * lurei_backup_vault, never pruned by sync/cleanup/reset), mutates the
+   * local store, then queues a live-sync entry. The queue is drained in
+   * order: each entry records its snapshot on the server vault, applies the
+   * write (updateProduct with idempotent addProduct fallback, deleteProduct
+   * for removals), and re-reads the persisted row via verifyProduct.
    * ------------------------------------------------------------------ */
-  var mirrorAdminProductToSheets = function (product) {
+  var cloneProductForBackup = function (product) {
     try {
-      var backend = window.LureiBackend;
-      if (!backend || typeof backend.isConfigured !== "function" || !backend.isConfigured()) {
-        return; /* no Web App URL configured — local-only save (by design) */
+      return JSON.parse(JSON.stringify(product));
+    } catch (error) {
+      return Object.assign({}, product);
+    }
+  };
+
+  var readBackupVault = function () {
+    try {
+      var parsed = JSON.parse(localStorage.getItem(BACKUP_VAULT_STORAGE_KEY) || "[]");
+      return Array.isArray(parsed) ? parsed.filter(function (entry) {
+        return entry && typeof entry === "object" && !Array.isArray(entry);
+      }) : [];
+    } catch (error) {
+      return [];
+    }
+  };
+
+  var readSyncQueue = function () {
+    try {
+      var parsed = JSON.parse(localStorage.getItem(SYNC_QUEUE_STORAGE_KEY) || "[]");
+      return Array.isArray(parsed) ? parsed.filter(function (entry) {
+        return entry && typeof entry === "object" && !Array.isArray(entry);
+      }) : [];
+    } catch (error) {
+      return [];
+    }
+  };
+
+  var readSyncStatus = function () {
+    try {
+      var parsed = JSON.parse(localStorage.getItem(SYNC_STATUS_STORAGE_KEY) || "null");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return Object.assign({ state: "idle", message: "", pending: readSyncQueue().length }, parsed);
       }
-      if (typeof backend.addProduct !== "function") return;
-      /* Cell-cap guard (mirrors Code.gs safeSheetText_): a Base64 photo is
-         larger than the 50,000-character Sheets cell limit, so shipping it
-         verbatim only produces a truncated, broken data URL in the cloud
-         copy. Oversized photo payloads are dropped from the mirror — the
-         full image always stays safe in the on-device localStorage and
-         IndexedDB layers, which are the system of record. */
-      var sheetsSafe = function (value) {
-        var text = String(value === null || value === undefined ? "" : value);
-        return text.length > 45000 ? "" : text;
+    } catch (error) {}
+    return { state: "idle", message: "", pending: readSyncQueue().length };
+  };
+
+  var emitSyncStatus = function (status) {
+    try {
+      if (typeof CustomEvent === "function") {
+        window.dispatchEvent(new CustomEvent("lurei-sync-status", { detail: status }));
+      }
+    } catch (error) {}
+  };
+
+  var writeSyncStatus = function (state, message, extra) {
+    var status = Object.assign(
+      {
+        state: state,
+        message: String(message || ""),
+        updatedAt: new Date().toISOString(),
+        pending: readSyncQueue().length,
+      },
+      extra || {}
+    );
+    try {
+      localStorage.setItem(SYNC_STATUS_STORAGE_KEY, JSON.stringify(status));
+    } catch (error) {}
+    emitSyncStatus(status);
+    return status;
+  };
+
+  var makeSnapshotId = function () {
+    return "BK-" + Date.now() + "-" + String(Math.floor(100000 + Math.random() * 900000));
+  };
+
+  var stripDataUrlsFromProduct = function (product) {
+    var clone = cloneProductForBackup(product);
+    Object.keys(clone || {}).forEach(function (key) {
+      var value = clone[key];
+      if (typeof value === "string" && /^data:image\//i.test(value.trim())) clone[key] = "";
+      if (Array.isArray(value)) {
+        clone[key] = value.filter(function (item) {
+          return !(typeof item === "string" && /^data:image\//i.test(item.trim()));
+        });
+      }
+    });
+    return clone;
+  };
+
+  /* Append-only local backup snapshot. Throws if the snapshot cannot be
+     persisted at all, so a mutation never proceeds without a backup. */
+  var recordLocalBackupSnapshot = function (product, action, meta) {
+    if (!product || typeof product !== "object" || Array.isArray(product)) {
+      throw new Error("Cannot back up an empty product record.");
+    }
+    var snapshot = Object.assign(
+      {
+        snapshotId: makeSnapshotId(),
+        timestamp: new Date().toISOString(),
+        action: String(action || "snapshot"),
+        productId: product.id !== undefined && product.id !== null ? String(product.id) : "",
+        productTitle: String(product.title || ""),
+        product: cloneProductForBackup(product),
+        actor: "admin",
+        schemaVersion: BACKUP_SCHEMA_VERSION,
+      },
+      meta && typeof meta === "object" ? meta : {}
+    );
+    var vault = readBackupVault();
+    vault.push(snapshot);
+    try {
+      localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(vault));
+      return snapshot;
+    } catch (quotaError) {
+      /* Quota fallback: keep the immutable snapshot metadata/fields, drop
+         oversized Base64 photos (they remain in the active store and
+         IndexedDB). Never prune or overwrite existing snapshots. */
+      try {
+        snapshot.product = stripDataUrlsFromProduct(snapshot.product);
+        snapshot.imagesOmitted = true;
+        vault[vault.length - 1] = snapshot;
+        localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(vault));
+        return snapshot;
+      } catch (retryError) {
+        throw new Error(
+          "Could not record the backup snapshot in Storage Vault; the change was not applied."
+        );
+      }
+    }
+  };
+
+  var findBackupSnapshot = function (snapshotId) {
+    var key = String(snapshotId === null || snapshotId === undefined ? "" : snapshotId).trim();
+    if (!key) return null;
+    var vault = readBackupVault();
+    for (var i = vault.length - 1; i >= 0; i--) {
+      if (String(vault[i].snapshotId) === key) return vault[i];
+    }
+    return null;
+  };
+
+  var listBackupSnapshots = function () {
+    return readBackupVault().slice().reverse();
+  };
+
+  var writeSyncQueue = function (queue) {
+    try {
+      localStorage.setItem(SYNC_QUEUE_STORAGE_KEY, JSON.stringify(Array.isArray(queue) ? queue : []));
+      return true;
+    } catch (error) {
+      return false;
+    }
+  };
+
+  var queuePendingSync = function (productId, action, snapshotId) {
+    var queue = readSyncQueue();
+    var entry = {
+      queueId: "q-" + Date.now() + "-" + String(Math.floor(100000 + Math.random() * 900000)),
+      productId: String(productId === null || productId === undefined ? "" : productId).trim(),
+      action: String(action || "update"),
+      snapshotId: String(snapshotId || ""),
+      createdAt: new Date().toISOString(),
+      attempts: 0,
+      lastError: "",
+    };
+    queue.push(entry);
+    writeSyncQueue(queue);
+    writeSyncStatus("pending", "Change queued for live server sync (" + queue.length + " pending).", {
+      pending: queue.length,
+    });
+    return entry;
+  };
+
+  var clearQueueEntry = function (queueId) {
+    var queue = readSyncQueue().filter(function (entry) {
+      return String(entry.queueId) !== String(queueId);
+    });
+    writeSyncQueue(queue);
+    return queue;
+  };
+
+  var markQueueEntryError = function (queueId, message) {
+    var queue = readSyncQueue().map(function (entry) {
+      if (String(entry.queueId) !== String(queueId)) return entry;
+      return Object.assign({}, entry, {
+        attempts: (Number(entry.attempts) || 0) + 1,
+        lastError: String(message || ""),
+      });
+    });
+    writeSyncQueue(queue);
+    return queue;
+  };
+
+  var findProductForSync = function (id) {
+    var key = String(id === null || id === undefined ? "" : id).trim();
+    if (!key) return null;
+    var resolved = resolve(defaults);
+    for (var i = 0; i < resolved.length; i++) {
+      if (String(resolved[i].id) === key) return resolved[i];
+    }
+    var raw = readStore();
+    for (var j = 0; j < raw.products.length; j++) {
+      if (String(raw.products[j].id) === key) return raw.products[j];
+    }
+    return findProductRecord(key);
+  };
+
+  var SHEETS_SAFE_CELL_LIMIT = 45000;
+  var sheetsSafeCell = function (value) {
+    var text = String(value === null || value === undefined ? "" : value);
+    return text.length > SHEETS_SAFE_CELL_LIMIT ? "" : text;
+  };
+
+  var buildServerProductPayload = function (product) {
+    var safeImage = sheetsSafeCell(product.image || "");
+    var safeImages = (Array.isArray(product.images) ? product.images : [])
+      .map(sheetsSafeCell)
+      .filter(function (src) {
+        return src !== "";
+      });
+    if (safeImage && safeImages.indexOf(safeImage) === -1) safeImages.unshift(safeImage);
+    return {
+      id: String(product.id),
+      title: product.title,
+      price: product.price,
+      category: product.category || "",
+      type: product.type || "",
+      image: safeImage,
+      images: safeImages,
+      description: product.description || "",
+      badge: product.badge || "",
+      stock: product.stock === undefined ? null : product.stock,
+      outOfStock: product.outOfStock === true,
+      dateAdded: product.dateAdded || new Date().toISOString(),
+    };
+  };
+
+  var isLiveBackendConfigured = function () {
+    var backend = window.LureiBackend;
+    return !!(backend && typeof backend.isConfigured === "function" && backend.isConfigured());
+  };
+
+  var requireLiveBackend = function () {
+    var backend = window.LureiBackend;
+    if (!isLiveBackendConfigured() || !backend) {
+      throw new Error(
+        "Live Google Apps Script backend is not configured; change saved in the backup vault and queued for sync."
+      );
+    }
+    return backend;
+  };
+
+  var normalizedCompareText = function (value) {
+    return String(value === null || value === undefined ? "" : value).trim().toLowerCase();
+  };
+
+  var verifyLiveProductMatches = async function (product, payload) {
+    var backend = requireLiveBackend();
+    if (typeof backend.verifyProduct !== "function") {
+      throw new Error("Live server does not support verifyProduct; cannot confirm persistence.");
+    }
+    var response = await backend.verifyProduct(String(product.id));
+    var live = response && response.product ? response.product : null;
+    if (!live) {
+      throw new Error("Live server verification returned no product for id " + product.id + ".");
+    }
+    var mismatches = [];
+    if (normalizedCompareText(live.title) !== normalizedCompareText(payload.title)) mismatches.push("title");
+    if (normalizedCompareText(live.type) !== normalizedCompareText(payload.type)) mismatches.push("type");
+    if (normalizedCompareText(live.category) !== normalizedCompareText(payload.category)) mismatches.push("category");
+    if (Math.round(Number(live.price) * 100) !== Math.round(Number(payload.price) * 100)) mismatches.push("price");
+    var liveStock = live.stock === "" || live.stock === undefined ? null : live.stock;
+    var wantStock = payload.stock === "" || payload.stock === undefined ? null : payload.stock;
+    if (String(liveStock) !== String(wantStock)) mismatches.push("stock");
+    if ((live.outOfStock === true) !== (payload.outOfStock === true)) mismatches.push("outOfStock");
+    if (normalizedCompareText(live.description) !== normalizedCompareText(payload.description)) mismatches.push("description");
+    if (normalizedCompareText(live.badge) !== normalizedCompareText(payload.badge)) mismatches.push("badge");
+    if (payload.image && normalizedCompareText(live.image) !== normalizedCompareText(payload.image)) mismatches.push("image");
+    if (mismatches.length) {
+      throw new Error(
+        "Live server verification mismatch for product #" + product.id + " (" + mismatches.join(", ") + ")."
+      );
+    }
+    return live;
+  };
+
+  var verifyLiveProductAbsent = async function (productId) {
+    var backend = requireLiveBackend();
+    if (typeof backend.verifyProduct !== "function") return;
+    try {
+      var response = await backend.verifyProduct(String(productId));
+      if (response && response.product) {
+        throw new Error("Product #" + productId + " still exists on the live server after delete.");
+      }
+    } catch (error) {
+      var message = String((error && error.message) || error || "");
+      if (/No product with id/i.test(message)) return;
+      throw error;
+    }
+  };
+
+  var syncEntryToServer = async function (entry) {
+    var backend = requireLiveBackend();
+    var productId = String(entry.productId || "").trim();
+    if (!productId) throw new Error("Sync queue entry has no product id.");
+    var snapshot = entry.snapshotId ? findBackupSnapshot(entry.snapshotId) : null;
+    if (!snapshot) {
+      var fallbackProduct = findProductForSync(productId);
+      if (fallbackProduct) {
+        snapshot = recordLocalBackupSnapshot(fallbackProduct, entry.action || "snapshot", {
+          source: "sync-recovery",
+        });
+        entry.snapshotId = snapshot.snapshotId;
+      }
+    }
+    if (snapshot && typeof backend.recordProductBackup === "function") {
+      await backend.recordProductBackup({
+        snapshotId: snapshot.snapshotId,
+        timestamp: snapshot.timestamp,
+        action: snapshot.action,
+        productId: snapshot.productId || productId,
+        productTitle: snapshot.productTitle || "",
+        product: snapshot.product || {},
+        actor: snapshot.actor || "admin",
+        schemaVersion: snapshot.schemaVersion || BACKUP_SCHEMA_VERSION,
+      });
+    }
+    if (entry.action === "remove") {
+      if (typeof backend.deleteProduct !== "function") {
+        throw new Error("Live server does not support deleteProduct.");
+      }
+      await backend.deleteProduct(productId);
+      await verifyLiveProductAbsent(productId);
+      return { removed: true, productId: productId };
+    }
+    var current = findProductForSync(productId);
+    if (!current) {
+      /* The product was removed again after this entry was queued; the later
+         remove entry will delete it live. Do not resurrect it here. */
+      return { skipped: true, productId: productId };
+    }
+    var payload = buildServerProductPayload(current);
+    if (entry.action === "add") {
+      if (typeof backend.addProduct !== "function") throw new Error("Live server does not support addProduct.");
+      await backend.addProduct(payload);
+    } else {
+      if (typeof backend.updateProduct !== "function") throw new Error("Live server does not support updateProduct.");
+      try {
+        await backend.updateProduct(payload);
+      } catch (updateError) {
+        var message = String((updateError && updateError.message) || updateError || "");
+        if (!/No product with id/i.test(message)) throw updateError;
+        if (typeof backend.addProduct !== "function") throw updateError;
+        await backend.addProduct(payload);
+      }
+    }
+    var live = await verifyLiveProductMatches(current, payload);
+    return { product: live, productId: productId };
+  };
+
+  var reconcilePendingLocked_ = async function () {
+    var queue = readSyncQueue();
+    if (!queue.length) {
+      var currentStatus = readSyncStatus();
+      if (currentStatus.state !== "synced" || Number(currentStatus.pending) !== 0) {
+        writeSyncStatus("synced", "All catalogue changes are verified on the live server.", {
+          pending: 0,
+        });
+      }
+      return { ok: true, synced: 0, pending: 0 };
+    }
+    writeSyncStatus("syncing", "Syncing " + queue.length + " change(s) to the live server...", {
+      pending: queue.length,
+    });
+    var synced = 0;
+    var failure = null;
+    var failedEntry = null;
+    while (true) {
+      var remaining = readSyncQueue();
+      if (!remaining.length) break;
+      var entry = remaining[0];
+      try {
+        await syncEntryToServer(entry);
+        clearQueueEntry(entry.queueId);
+        synced++;
+      } catch (error) {
+        failure = error;
+        failedEntry = entry;
+        var errorMessage = String((error && error.message) || error || "Live sync failed.");
+        markQueueEntryError(entry.queueId, errorMessage);
+        break;
+      }
+    }
+    var pending = readSyncQueue().length;
+    if (failure) {
+      var message = String((failure && failure.message) || failure || "Live sync failed.");
+      var label = failedEntry && failedEntry.productId ? "product #" + failedEntry.productId : "change";
+      writeSyncStatus(
+        "error",
+        "Live sync failed for " + label + ": " + message +
+          " The change is saved in the backup vault and queued for retry.",
+        { pending: pending, lastError: message, failedProductId: failedEntry ? failedEntry.productId : "" }
+      );
+      return {
+        ok: false,
+        synced: synced,
+        pending: pending,
+        error: message,
+        failedProductId: failedEntry ? String(failedEntry.productId || "") : "",
       };
-      backend
-        .addProduct({
-          /* Full record: the canonical 7 Sheets columns plus the extra
-             fields Code.gs preserves as additional columns, so a re-fetch
-             from the Products tab rebuilds the same product. */
-          id: product.id,
-          title: product.title,
-          price: product.price,
-          category: product.category || "",
-          type: product.type || "",
-          image: sheetsSafe(product.image || ""),
-          images: (Array.isArray(product.images) ? product.images : [])
-            .map(function (src) {
-              return sheetsSafe(src);
-            })
-            .filter(function (src) {
-              return src !== "";
-            }),
-          description: product.description || "",
-          badge: product.badge || "",
-          stock: product.stock,
-          outOfStock: product.outOfStock === true,
-          dateAdded: product.dateAdded || new Date().toISOString(),
-        })
-        .then(function (result) {
-          var saved = result && result.product ? result.product : {};
-          window.LureiDebug.log(
-            "LUREÍ product mirrored to the Google Sheets Products tab:",
-            saved["Product ID"] || saved.id || product.title
-          );
-        })
-        .catch(function (error) {
-          console.warn(
-            "LUREÍ could not mirror the product to Google Sheets (local copy is safe):",
-            error && error.message ? error.message : error
-          );
-        });
-    } catch (mirrorError) {
-      /* A mirror exception must never break the admin save. */
     }
+    writeSyncStatus("synced", "All catalogue changes are verified on the live server.", {
+      pending: 0,
+      lastError: "",
+      failedProductId: "",
+    });
+    return { ok: true, synced: synced, pending: 0 };
   };
 
-  /* Sheets purge — the delete half of the mirror. Fired from the Recycle
-     Bin's Permanent Delete (and Empty Bin) after every local layer is
-     already wiped, so a Sheets failure can never resurrect the record
-     locally: the request is best-effort and only removes the cloud copy. */
-  var purgeProductFromSheets_ = function (id) {
+  var reconcileChain = Promise.resolve();
+  var reconcilePendingCatalogue = function () {
+    var run = function () {
+      return reconcilePendingLocked_();
+    };
+    var next = reconcileChain.then(run, run);
+    reconcileChain = next.catch(function () {});
+    return next;
+  };
+
+  var schedulePendingSync = function () {
     try {
-      var backend = window.LureiBackend;
-      if (!backend || typeof backend.isConfigured !== "function" || !backend.isConfigured()) {
-        return; /* no Web App URL configured — nothing to delete remotely */
+      var pendingPromise = reconcilePendingCatalogue();
+      if (pendingPromise && typeof pendingPromise.catch === "function") {
+        pendingPromise.catch(function () {});
       }
-      if (typeof backend.deleteProduct !== "function") return;
-      var key = String(id === null || id === undefined ? "" : id).trim();
-      if (!key) return;
-      backend
-        .deleteProduct(key)
-        .then(function (result) {
-          window.LureiDebug.log(
-            "LUREÍ product deleted from the Google Sheets Products tab:",
-            (result && result.deletedId) || key
-          );
-        })
-        .catch(function (error) {
-          console.warn(
-            "LUREÍ could not delete the product from Google Sheets (local wipe already done):",
-            error && error.message ? error.message : error
-          );
-        });
-    } catch (purgeError) {
-      /* A purge exception must never break the permanent delete. */
+      return pendingPromise;
+    } catch (error) {
+      return Promise.resolve({ ok: false, pending: readSyncQueue().length, error: String(error && error.message || error) });
     }
   };
 
+  var clearPurgeRegistryForRestore = function (product) {
+    try {
+      var key = String(product.id === null || product.id === undefined ? "" : product.id).trim();
+      var titleKey = normalizeTitle(product.title);
+      var stored = readPurgeRegistry().filter(function (entry) {
+        var entryId = productIdKey(entry.id);
+        var entryTitle = normalizeTitle(entry.title);
+        if (key && entryId === key) return false;
+        if (titleKey && entryTitle === titleKey) return false;
+        return true;
+      });
+      writeFlag(PURGE_STORAGE_KEY, JSON.stringify(stored));
+    } catch (error) {}
+  };
+
+  var storeLocalRestoredProduct = function (product, options) {
+    var clean = sanitize(product);
+    if (!clean || !isUsable(clean)) {
+      throw new Error("Restored product is invalid or incomplete.");
+    }
+    var key = String(clean.id);
+    var opts = options || {};
+    if (opts.clearPurge !== false) clearPurgeRegistryForRestore(clean);
+    var next = readStore();
+    next.removed = next.removed.filter(function (entry) {
+      return String(entry) !== key;
+    });
+    var replaced = false;
+    next.products = next.products.map(function (existing) {
+      if (String(existing.id) === key) {
+        replaced = true;
+        return clean;
+      }
+      return existing;
+    });
+    if (!replaced) next.products.push(clean);
+    removeFromRecycleBin([key]);
+    if (opts.snapshotId) {
+      /* restoring from a backup snapshot also clears any queued remove so the
+         immediate push/reconcile can succeed deterministically. */
+      var queue = readSyncQueue().filter(function (entry) {
+        return String(entry.productId) !== key;
+      });
+      writeSyncQueue(queue);
+    }
+    commit(next);
+    return clean;
+  };
+
+  var applyRestoreWithLiveVerification = async function (product, snapshot) {
+    var clean = sanitize(product);
+    if (!clean || !isUsable(clean)) {
+      throw new Error("Backup snapshot product is invalid or incomplete.");
+    }
+    var key = String(clean.id);
+    var before = findProductForSync(key);
+    var backup = recordLocalBackupSnapshot(before || clean, "restore", {
+      restoredFrom: snapshot && snapshot.snapshotId ? snapshot.snapshotId : "",
+    });
+    var restored = storeLocalRestoredProduct(clean, { snapshotId: snapshot ? snapshot.snapshotId : "" });
+    var entry = queuePendingSync(key, "update", backup.snapshotId);
+    var syncResult = await reconcilePendingCatalogue();
+    if (syncResult && syncResult.ok) {
+      return { ok: true, synced: true, pending: 0, product: restored, snapshotId: backup.snapshotId };
+    }
+    var stillQueued = readSyncQueue().some(function (item) {
+      return String(item.queueId) === String(entry.queueId);
+    });
+    return {
+      ok: false,
+      synced: false,
+      pending: readSyncQueue().length,
+      product: restored,
+      snapshotId: backup.snapshotId,
+      queued: stillQueued,
+      error: (syncResult && syncResult.error) || "Restored locally but live server verification failed; queued for retry.",
+    };
+  };
+
+  var restoreFromBackup = async function (snapshotId) {
+    var key = String(snapshotId === null || snapshotId === undefined ? "" : snapshotId).trim();
+    if (!key) throw new Error("Restore needs a snapshot id.");
+    var snapshot = findBackupSnapshot(key);
+    if (snapshot && snapshot.product) {
+      return await applyRestoreWithLiveVerification(snapshot.product, snapshot);
+    }
+    /* Not in local vault: try the server backup vault and pull the verified
+       product back into the local catalogue. */
+    var backend = requireLiveBackend();
+    if (typeof backend.restoreProductBackup !== "function") {
+      throw new Error("Backup snapshot not found: " + key);
+    }
+    var response = await backend.restoreProductBackup(key);
+    var restoredProduct = response && response.restored && response.restored.product
+      ? response.restored.product
+      : null;
+    if (!restoredProduct) {
+      throw new Error("Live server restore returned no product for snapshot " + key + ".");
+    }
+    var before = findProductForSync(restoredProduct.id);
+    recordLocalBackupSnapshot(before || restoredProduct, "restore", { restoredFrom: key });
+    var localRestored = storeLocalRestoredProduct(restoredProduct, { snapshotId: key });
+    var queue = readSyncQueue().filter(function (entry) {
+      return String(entry.productId) !== String(localRestored.id);
+    });
+    writeSyncQueue(queue);
+    writeSyncStatus("synced", "Restored snapshot " + key + " and verified it on the live server.", {
+      pending: 0,
+      lastError: "",
+      failedProductId: "",
+    });
+    return {
+      ok: true,
+      synced: true,
+      pending: readSyncQueue().length,
+      product: localRestored,
+      snapshotId: key,
+      serverRestored: true,
+    };
+  };
+
+  /* ------------------------------------------------------------------ *
+   * Store API
+   * ------------------------------------------------------------------ */
   var store = {
     storageKey: MASTER_STORAGE_KEY,
     categories: CATEGORIES,
@@ -4555,7 +5182,7 @@
 
       if (!product) {
         throw new Error(
-          "Only the 50 verified catalogue pieces can be published; new products are locked to the allowlist."
+          "A product needs a name, type, valid price and stock before it can be published."
         );
       }
       if (!isUsable(product)) {
@@ -4572,25 +5199,57 @@
         throw new Error('"' + product.title + '" is already in the catalogue.');
       }
 
+      /* Backup-first: the new record is captured in the immutable vault
+         BEFORE it is committed to the active catalogue, then queued for
+         verified live sync. A sync failure never loses the local piece. */
+      var snapshot = recordLocalBackupSnapshot(product, "add", { source: "editor" });
+
       var next = readStore();
       next.removed = next.removed.filter(function (key) {
         return key !== String(id);
       });
       next.products.push(product);
       commit(next);
-      /* Mirror the new piece to the Google Sheets "Products" tab (best
-         effort — the local saves above are already committed and remain
-         the system of record). */
-      mirrorAdminProductToSheets(product);
+      queuePendingSync(String(product.id), "add", snapshot.snapshotId);
+      schedulePendingSync();
       return product;
     },
 
     update: function (id, patch) {
+      var key = String(id === null || id === undefined ? "" : id).trim();
+      var before = findProductForSync(key);
       var result = upsertOverrides(id, patch);
       if (!result.changed) {
         throw new Error("That product is no longer in the catalogue. Refresh the page.");
       }
+      var updated = null;
+      result.store.products.some(function (item) {
+        if (String(item.id) === key) {
+          updated = item;
+          return true;
+        }
+        return false;
+      });
+      var patchObj = isPlainProduct(patch) ? patch : {};
+      var patchKeys = Object.keys(patchObj).filter(function (name) {
+        return patchObj[name] !== undefined;
+      });
+      var onlyStock = patchKeys.length > 0 && patchKeys.every(function (name) {
+        return name === "stock" || name === "outOfStock";
+      });
+      var action = "edit";
+      if (onlyStock) {
+        action = patchKeys.indexOf("stock") !== -1 ? "stock" : "out-of-stock";
+      }
+      /* Backup-first: snapshot the pre-edit product before committing. */
+      var snapshot = recordLocalBackupSnapshot(
+        before || updated || patchObj,
+        action,
+        { source: "editor" }
+      );
       commit(result.store);
+      queuePendingSync(key, "update", snapshot.snapshotId);
+      schedulePendingSync();
       return true;
     },
 
@@ -4619,7 +5278,7 @@
        cannot resurrect the piece behind the owner's back. Permanent
        deletion is a separate, deliberate act: store.purgeFromBin(). */
     remove: function (id) {
-      var key = String(id);
+      var key = String(id).trim();
       var next = readStore();
 
       var victim = null;
@@ -4630,23 +5289,31 @@
         }
         return false;
       });
-      if (!victim) victim = findProductRecord(key);
+      if (!victim) victim = findProductForSync(key);
+      if (!victim) {
+        throw new Error("That product is no longer in the catalogue.");
+      }
+      /* Backup-first: full snapshot recorded before the piece can leave the
+         active catalogue; then it lands in the recycle bin as before. */
+      var snapshot = recordLocalBackupSnapshot(victim, "remove", {
+        source: "storefront-editor",
+      });
 
       next.products = next.products.filter(function (p) {
         return String(p.id) !== key;
       });
 
-      if (victim) {
-        addToRecycleBin({
-          id: key,
-          product: victim,
-          deletedAt: new Date().toISOString(),
-          origin: "storefront-editor",
-        });
-      }
+      addToRecycleBin({
+        id: key,
+        product: victim,
+        deletedAt: new Date().toISOString(),
+        origin: "storefront-editor",
+      });
 
       if (next.removed.indexOf(key) === -1) next.removed.push(key);
       commit(next);
+      queuePendingSync(key, "remove", snapshot.snapshotId);
+      schedulePendingSync();
       return true;
     },
 
@@ -4654,7 +5321,7 @@
        longer lives in the active store — puts the binned copy straight
        back, byte-for-byte, original dateAdded intact. */
     restore: function (id) {
-      var key = String(id);
+      var key = String(id).trim();
       var next = readStore();
       next.removed = next.removed.filter(function (entry) {
         return entry !== key;
@@ -4663,8 +5330,13 @@
       var present = next.products.some(function (p) {
         return String(p.id) === key;
       });
-      if (!present) {
-        var seed = null;
+      var seed = null;
+      if (present) {
+        seed = next.products.filter(function (p) {
+          return String(p.id) === key;
+        })[0];
+      }
+      if (!seed) {
         readRecycleBin().some(function (entry) {
           if (String(entry.id) === key) {
             seed = entry.product;
@@ -4672,15 +5344,27 @@
           }
           return false;
         });
-        if (!seed) seed = findProductRecord(key);
-        if (seed) {
-          var revived = sanitize(seed);
-          if (revived && isUsable(revived)) next.products.push(revived);
+      }
+      if (!seed) seed = findProductForSync(key);
+      if (!seed) {
+        throw new Error("That product is no longer available to restore.");
+      }
+      /* Backup-first snapshot before restoring, then clear any purge/tombstone
+         state so the piece can re-enter the catalogue deterministically. */
+      var snapshot = recordLocalBackupSnapshot(seed, "restore", { source: "recycle-bin" });
+      clearPurgeRegistryForRestore(seed);
+      if (!present) {
+        var revived = sanitize(seed);
+        if (!revived || !isUsable(revived)) {
+          throw new Error("That binned product record is invalid or incomplete.");
         }
+        next.products.push(revived);
       }
 
       removeFromRecycleBin([key]);
       commit(next);
+      queuePendingSync(key, "update", snapshot.snapshotId);
+      schedulePendingSync();
       return true;
     },
 
@@ -4692,9 +5376,24 @@
       return readRecycleBin();
     },
 
-    /* Restore a binned product into the live catalogue (see restore()). */
-    restoreFromBin: function (id) {
-      return store.restore(id);
+    /* Restore a binned product into the live catalogue and immediately push
+       it to the live server, verifying persistence before reporting synced. */
+    restoreFromBin: async function (id) {
+      var key = String(id === null || id === undefined ? "" : id).trim();
+      store.restore(key);
+      var syncResult = await reconcilePendingCatalogue();
+      var product = findProductForSync(key);
+      if (syncResult && syncResult.ok) {
+        return { ok: true, synced: true, pending: 0, product: product, restoredId: key };
+      }
+      return {
+        ok: false,
+        synced: false,
+        pending: readSyncQueue().length,
+        product: product,
+        restoredId: key,
+        error: (syncResult && syncResult.error) || "Restored locally but live server sync failed; queued for retry.",
+      };
     },
 
     /* PERMANENT delete — the only destructive step in the workflow, and the
@@ -4711,11 +5410,12 @@
          5. Google Sheets "Products" tab — a best-effort deleteProduct request
             removes the row from the cloud copy (local already wiped either
             way; a Sheets failure is logged, never surfaced as an error). */
-    purgeFromBin: function (id) {
-      var key = String(id);
+    purgeFromBin: async function (id) {
+      var key = String(id === null || id === undefined ? "" : id).trim();
 
-      /* Capture the binned record BEFORE erasing it, so the vault purge and
-         the Sheets delete know exactly which id + title to target. */
+      /* Capture the binned record BEFORE erasing it, so the backup vault,
+         the verified-vault purge and the live delete know exactly which id +
+         title to target. */
       var binned = null;
       readRecycleBin().some(function (entry) {
         if (String(entry.id) === key) {
@@ -4723,6 +5423,19 @@
           return true;
         }
         return false;
+      });
+      if (!binned) {
+        throw new Error("That item is no longer in the Recycle Bin.");
+      }
+      var snapshotTarget = binned.product || findProductForSync(key);
+      if (!snapshotTarget) {
+        throw new Error("That binned item has no product record to back up.");
+      }
+      /* Backup-first + explicit destructive wipe: the immutable Storage Vault
+         keeps this snapshot forever; only the intended bin/verified/purge
+         state is removed below. */
+      var snapshot = recordLocalBackupSnapshot(snapshotTarget, "permanent-delete", {
+        source: "recycle-bin",
       });
 
       removeFromRecycleBin([key]);
@@ -4776,20 +5489,87 @@
         }
       } catch (durabilityError) {}
 
-      purgeProductFromSheets_(key);
-      return true;
+      queuePendingSync(key, "remove", snapshot.snapshotId);
+      var syncResult = await reconcilePendingCatalogue();
+      if (syncResult && syncResult.ok) {
+        return {
+          ok: true,
+          synced: true,
+          pending: 0,
+          deletedId: key,
+          snapshotId: snapshot.snapshotId,
+          product: snapshotTarget,
+        };
+      }
+      return {
+        ok: false,
+        synced: false,
+        pending: readSyncQueue().length,
+        deletedId: key,
+        snapshotId: snapshot.snapshotId,
+        product: snapshotTarget,
+        error: (syncResult && syncResult.error) || "Deleted locally but live server delete failed; queued for retry.",
+      };
     },
 
     /* Permanently erase every binned record at once — each one goes through
        the exact same full-wipe path as an individual Permanent Delete. */
-    emptyBin: function () {
+    emptyBin: async function () {
       var entries = readRecycleBin();
-      var self = this;
-      entries.forEach(function (entry) {
-        self.purgeFromBin(entry.id);
+      var results = [];
+      for (var i = 0; i < entries.length; i++) {
+        try {
+          results.push(await store.purgeFromBin(entries[i].id));
+        } catch (error) {
+          results.push({
+            ok: false,
+            deletedId: entries[i].id,
+            error: String((error && error.message) || error),
+          });
+        }
+      }
+      /* purgeFromBin already removed each erased row after its backup
+         succeeded; keep any entry that failed before its local wipe so it
+         stays visible and can be retried (never drop it silently). */
+      var remaining = readRecycleBin();
+      writeRecycleBin(remaining);
+      var failed = results.filter(function (entry) {
+        return entry && entry.ok === false;
       });
-      writeRecycleBin([]);
-      return true;
+      return { ok: failed.length === 0, results: results, failed: failed };
+    },
+
+    /* Immutable backup vault + live sync inspection/retry surface. */
+    backups: function () {
+      return listBackupSnapshots();
+    },
+    serverBackups: async function () {
+      var backend = requireLiveBackend();
+      if (typeof backend.listProductBackups !== "function") {
+        throw new Error("Live server does not support listProductBackups.");
+      }
+      var response = await backend.listProductBackups();
+      return response && Array.isArray(response.snapshots) ? response.snapshots : [];
+    },
+    restoreFromBackup: function (snapshotId) {
+      return restoreFromBackup(snapshotId);
+    },
+    syncStatus: function () {
+      return readSyncStatus();
+    },
+    pendingSync: function () {
+      return readSyncQueue();
+    },
+    syncNow: function () {
+      return reconcilePendingCatalogue();
+    },
+    verifyLiveProduct: async function (id) {
+      var backend = requireLiveBackend();
+      if (typeof backend.verifyProduct !== "function") {
+        throw new Error("Live server does not support verifyProduct.");
+      }
+      var response = await backend.verifyProduct(String(id));
+      return response && response.product ? response.product : null;
     },
 
     /* The dedicated admin-added registry (lurei_new_admin_products): every
@@ -4885,6 +5665,9 @@
     sanitizeProduct: sanitize,
     sanitizeShopperItem: sanitizeShopperItem,
     isAllowlistedProductId: isAllowlistedProductId,
+    isAdminProductId: isAdminProductId,
+    isAddressableProductId: isAddressableProductId,
+    resolveProductIdentity: resolveProductIdentity,
     verifiedRowById: verifiedRowById,
     canonicalVerifiedImage: canonicalVerifiedImage,
     maxCataloguePrice: MAX_CATALOGUE_PRICE,
@@ -4922,7 +5705,18 @@
     verifiedBaseKey: VERIFIED_STORAGE_KEY,
     adminNewKey: ADMIN_NEW_STORAGE_KEY,
     recycleBinKey: RECYCLE_BIN_STORAGE_KEY,
+    backupVaultKey: BACKUP_VAULT_STORAGE_KEY,
+    syncQueueKey: SYNC_QUEUE_STORAGE_KEY,
+    syncStatusKey: SYNC_STATUS_STORAGE_KEY,
     verifiedBase: readVerifiedBase,
+    backupVault: listBackupSnapshots,
+    restoreFromBackup: function (snapshotId) { return store.restoreFromBackup(snapshotId); },
+    serverBackups: function () { return store.serverBackups(); },
+    syncStatus: function () { return store.syncStatus(); },
+    pendingSync: function () { return store.pendingSync(); },
+    syncNow: function () { return store.syncNow(); },
+    verifyLiveProduct: function (id) { return store.verifyLiveProduct(id); },
+    buildServerProductPayload: buildServerProductPayload,
     adminNewProducts: function () {
       return store.adminNew();
     },
@@ -4940,6 +5734,9 @@
         verified: readVerifiedBase(),
         adminNew: readAdminNew(),
         recycleBin: readRecycleBin(),
+        backupVault: readBackupVault(),
+        pendingSync: readSyncQueue(),
+        syncStatus: readSyncStatus(),
         catalogue: readStore(),
       };
       var blob = new Blob([JSON.stringify(snapshot, null, 2)], {
@@ -4961,6 +5758,21 @@
        collections.html recovery entry point to re-seed the shelf when a
        sweep recovered items the current paint does not show. */
     refreshFromStore: notify,
+  };
+
+  /* Compact sync surface for editor/dashboard banners + retry controls. */
+  window.LureiSync = {
+    status: function () { return readSyncStatus(); },
+    pending: function () { return readSyncQueue(); },
+    retry: function () { return reconcilePendingCatalogue(); },
+    backups: function () { return listBackupSnapshots(); },
+    restoreFromBackup: function (snapshotId) { return restoreFromBackup(snapshotId); },
+    serverBackups: function () {
+      return store.serverBackups();
+    },
+    verifyProduct: function (id) {
+      return store.verifyLiveProduct(id);
+    },
   };
 
   /* Any other tab on the site re-renders the moment the catalogue moves,
@@ -6032,7 +6844,64 @@
      entry from history, so a later Back gesture can never resurrect the
      editor from bfcache after the flag has been cleared. leaveEditMode above
      stays for the unauthorized-mount path, which must remain here. */
-  var exitToDashboard = function () {
+  var editSyncStatusNode = null;
+  var editSyncExiting = false;
+
+  var renderEditSyncStatus = function (status) {
+    var node = editSyncStatusNode;
+    if (!node) return;
+    var state = (status && status.state) || "idle";
+    var pending = status && status.pending !== undefined ? Number(status.pending) || 0 : 0;
+    if (state === "syncing") {
+      node.textContent = "SYNCING TO LIVE SERVER...";
+      node.dataset.state = "syncing";
+    } else if (state === "error") {
+      node.textContent =
+        "LIVE SYNC FAILED (" + pending + " PENDING) — SAVED IN STORAGE VAULT. RETRY BEFORE EXITING.";
+      node.dataset.state = "error";
+    } else if (state === "pending" || pending > 0) {
+      node.textContent = pending + " CHANGE(S) QUEUED FOR LIVE SYNC";
+      node.dataset.state = "pending";
+    } else if (state === "synced") {
+      node.textContent = "SYNCED & VERIFIED ON LIVE SERVER";
+      node.dataset.state = "synced";
+    } else {
+      node.textContent = "";
+      node.dataset.state = "idle";
+    }
+    node.hidden = !node.textContent;
+    var retryBtn = document.querySelector("[data-lurei-retry-sync]");
+    if (retryBtn) retryBtn.hidden = state !== "error" && pending === 0;
+  };
+
+  var exitToDashboard = async function () {
+    if (editSyncExiting) return;
+    editSyncExiting = true;
+    var exitBtn = document.querySelector(".lurei-edit-bar__exit");
+    if (exitBtn) {
+      exitBtn.disabled = true;
+      exitBtn.textContent = "SAVING & SYNCING...";
+    }
+    renderEditSyncStatus({ state: "syncing", pending: 0 });
+    var result = null;
+    try {
+      result = await store.syncNow();
+    } catch (error) {
+      result = { ok: false, pending: store.pendingSync().length, error: String((error && error.message) || error) };
+    }
+    if (!result || !result.ok || (result.pending && Number(result.pending) > 0)) {
+      var failureMessage =
+        (result && result.error) ||
+        "Live server sync could not be verified. Changes remain in Storage Vault and are queued for retry.";
+      editSyncExiting = false;
+      if (exitBtn) {
+        exitBtn.disabled = false;
+        exitBtn.textContent = "EXIT & SAVE";
+      }
+      renderEditSyncStatus({ state: "error", pending: (result && result.pending) || store.pendingSync().length });
+      announce("EXIT blocked: " + failureMessage + " Use RETRY SYNC, then exit again.");
+      return;
+    }
     catalogue.exitEditMode();
     try {
       sessionStorage.removeItem("lurei_admin_edit_active");
@@ -6056,6 +6925,23 @@
     window.location.replace("admin-dashboard.html");
   };
 
+  var retryPendingSyncFromEditor = async function () {
+    renderEditSyncStatus({ state: "syncing", pending: store.pendingSync().length });
+    var result = null;
+    try {
+      result = await store.syncNow();
+    } catch (error) {
+      result = { ok: false, error: String((error && error.message) || error) };
+    }
+    if (result && result.ok) {
+      announce("Live catalogue sync verified on the server.");
+    } else {
+      announce("Retry failed: " + ((result && result.error) || "Live sync failed."));
+    }
+    renderEditSyncStatus(store.syncStatus());
+    return result;
+  };
+
   var buildEditBar = function () {
     var bar = document.createElement("div");
     bar.className = "lurei-edit-bar";
@@ -6064,10 +6950,41 @@
     bar.innerHTML =
       '<span class="lurei-edit-bar__pulse" aria-hidden="true"></span>' +
       '<strong class="lurei-edit-bar__title">EDITING LIVE STOREFRONT</strong>' +
-      '<span class="lurei-edit-bar__hint">Every change saves to your live catalogue instantly</span>' +
+      '<span class="lurei-edit-bar__hint">Every change saves to the backup vault, local catalogue and live server</span>' +
+      '<span class="lurei-edit-bar__sync" data-lurei-sync-status hidden></span>' +
+      '<button class="lurei-edit-bar__retry" type="button" data-lurei-retry-sync hidden>RETRY SYNC</button>' +
       '<button class="lurei-edit-bar__exit" type="button">EXIT &amp; SAVE</button>';
 
     bar.querySelector(".lurei-edit-bar__exit").addEventListener("click", exitToDashboard);
+    bar.querySelector("[data-lurei-retry-sync]").addEventListener("click", retryPendingSyncFromEditor);
+    editSyncStatusNode = bar.querySelector("[data-lurei-sync-status]");
+    try {
+      var syncEl = bar.querySelector("[data-lurei-sync-status]");
+      if (syncEl) {
+        syncEl.style.marginLeft = "auto";
+        syncEl.style.fontSize = "11px";
+        syncEl.style.fontWeight = "700";
+        syncEl.style.letterSpacing = ".04em";
+      }
+      var retryEl = bar.querySelector("[data-lurei-retry-sync]");
+      if (retryEl) {
+        retryEl.style.marginLeft = "8px";
+      }
+    } catch (styleError) {}
+    renderEditSyncStatus(store.syncStatus());
+    var lastAnnouncedErrorAt = "";
+    window.addEventListener("lurei-sync-status", function (event) {
+      var status = event && event.detail ? event.detail : store.syncStatus();
+      renderEditSyncStatus(status);
+      if (status && status.state === "error" && status.updatedAt && status.updatedAt !== lastAnnouncedErrorAt) {
+        lastAnnouncedErrorAt = status.updatedAt;
+        announce(
+          "Live sync failed: " +
+            (status.message || status.lastError || "Unknown error") +
+            " Change is saved in the backup vault and queued for retry."
+        );
+      }
+    });
     return bar;
   };
 
@@ -6287,7 +7204,7 @@
           /* Idempotent whether or not the grid rebuild already detached this
              form: remove() on an orphaned node is a no-op. */
           closeInline();
-          announce('"' + title + '" updated.');
+          announce('"' + title + '" saved locally — syncing to the live server.');
         } catch (error) {
           editingId = product.id;
           flashError(wrap, error.message);
@@ -6312,7 +7229,7 @@
       }
       try {
         store.remove(product.id);
-        announce('"' + product.title + '" moved to the Recycle Bin.');
+        announce('"' + product.title + '" moved to the Recycle Bin — syncing removal to the live server.');
       } catch (error) {
         flashError(wrap, error.message);
       }
@@ -6892,7 +7809,7 @@ var onGridClick = function (event) {
       try {
         store.setStock(product.id, restore, false);
         lastKnownStock[product.id] = restore;
-        announce('"' + product.title + '" is back in stock — ' + restore + " left.");
+        announce('"' + product.title + '" is back in stock (' + restore + " left) — syncing to the live server.");
       } catch (error) {
         announce(error.message);
       }
@@ -6908,7 +7825,7 @@ var onGridClick = function (event) {
         lastKnownStock[product.id] = product.stock;
       }
       store.setStock(product.id, 0, true);
-      announce('"' + product.title + '" marked out of stock.');
+      announce('"' + product.title + '" marked out of stock — syncing to the live server.');
     } catch (error) {
       announce(error.message);
     }
@@ -6955,7 +7872,7 @@ var onGridClick = function (event) {
       if (editingTarget) {
         store.update(editingTarget.id, payload);
         closeModal();
-        announce('"' + payload.title + '" saved — the storefront gallery is updated.');
+        announce('"' + payload.title + '" saved locally — syncing to the live server.');
         return;
       }
 
@@ -6972,7 +7889,7 @@ var onGridClick = function (event) {
       }
 
       closeModal();
-      announce('"' + created.title + '" is now live on the storefront.');
+      announce('"' + created.title + '" saved to the backup vault — syncing to the live storefront.');
     } catch (error) {
       errorHost.textContent = error.message;
       errorHost.hidden = false;
@@ -7081,7 +7998,7 @@ var onGridClick = function (event) {
         announce(
           modalTargetId === null
             ? "Photo staged out."
-            : "Photo deleted — the live catalogue is updated (" +
+            : "Photo removed locally — syncing to the live server (" +
               pendingImages.length +
               (pendingImages.length === 1 ? " photo left" : " photos left") +
               ")."
@@ -7687,6 +8604,7 @@ var onGridClick = function (event) {
 
   /** Luxury toast — bottom-centre pill, auto-dismisses. */
   const showLureiToast = (message, type = "success") => {
+    if (!document.body) return;
     let toast = document.querySelector(".lurei-toast");
     if (!toast) {
       toast = document.createElement("div");
@@ -9000,8 +9918,8 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     const clean = api.sanitizeProduct(row);
     if (!clean) return null;
     if (
-      typeof api.isAllowlistedProductId === "function" &&
-      !api.isAllowlistedProductId(clean.id)
+      typeof api.isAddressableProductId === "function" &&
+      !api.isAddressableProductId(clean.id)
     ) {
       return null;
     }
@@ -10098,6 +11016,10 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
       currencyAtOrder: currencyCode(),
       status: "pending",
       createdAt: new Date().toISOString(),
+      /* Cleared only after insertOrder confirms the Sheet append. The admin
+         dashboard merges still-pending local orders so the same-browser
+         overview sees the order immediately. */
+      _syncPending: true,
     };
 
     /* Plain-key aliases for consumers that read `total` / `date`: total
@@ -10116,6 +11038,13 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
       } catch {}
       stored.push(orderRecord);
       localStorage.setItem(ORDERS_KEY, JSON.stringify(stored));
+      try {
+        window.dispatchEvent(
+          new CustomEvent("lurei-orders-updated", {
+            detail: { orderId: orderRecord.orderId, patch: { _syncPending: true } },
+          })
+        );
+      } catch (dispatchError) {}
     } catch (storageError) {
       /* Storage can genuinely fail (private browsing, quota exceeded, storage
          disabled). Swallowing this loses the order silently while the customer
@@ -10136,24 +11065,84 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
        success panel and WhatsApp handoff must not wait on a network call.
        The same orderId is written here and in the local record, so the
        dashboard, the PDF invoice and the WhatsApp message all agree. */
+    const updateLocalOrderSyncState = (orderId, patch) => {
+      try {
+        const ORDERS_KEY = "lurei_orders";
+        let stored = [];
+        try {
+          const parsed = JSON.parse(localStorage.getItem(ORDERS_KEY) || "[]");
+          if (Array.isArray(parsed)) stored = parsed;
+        } catch {}
+        let changed = false;
+        const next = stored.map((row) => {
+          if (!row || String(row.orderId) !== String(orderId)) return row;
+          changed = true;
+          return Object.assign({}, row, patch);
+        });
+        if (changed) {
+          localStorage.setItem(ORDERS_KEY, JSON.stringify(next));
+          try {
+            window.dispatchEvent(
+              new CustomEvent("lurei-orders-updated", { detail: { orderId: orderId, patch: patch } })
+            );
+          } catch {}
+        }
+      } catch (stateError) {
+        console.warn("[Orders] could not update local sync state:", stateError && stateError.message);
+      }
+    };
+
     if (window.LureiBackend && typeof window.LureiBackend.insertOrder === "function") {
       window.LureiBackend.insertOrder(orderRecord)
         .then((result) => {
           if (result && result.skipped && result.reason === "not-configured") {
+            updateLocalOrderSyncState(orderRecord.orderId, {
+              _syncPending: true,
+              _syncError: "Live Apps Script backend is not configured.",
+            });
             window.LureiDebug.log("[Orders] Apps Script not configured; order kept in localStorage only.");
+            if (typeof showLureiToast === "function") {
+              showLureiToast(
+                "Order saved on this device, but cloud dashboard sync is not configured. Keep your order reference.",
+                "error"
+              );
+            }
+            return;
           }
+          updateLocalOrderSyncState(orderRecord.orderId, {
+            _syncPending: false,
+            _syncedAt: new Date().toISOString(),
+            _syncError: "",
+          });
         })
         .catch((uploadError) => {
-          console.warn("[Orders] Sheet upload failed:", uploadError && uploadError.message);
-          /* The local copy already exists, so the order is not lost — but
-             the admin will not see it, so tell the shopper. */
+          const uploadMessage = (uploadError && uploadError.message) || "Sheet upload failed";
+          console.warn("[Orders] Sheet upload failed:", uploadMessage);
+          updateLocalOrderSyncState(orderRecord.orderId, {
+            _syncPending: true,
+            _syncError: uploadMessage,
+          });
+          /* The local copy already exists and remains visible to the admin on
+             this browser — tell the shopper live sync failed so they keep the
+             reference and contact us if needed. */
           if (typeof showLureiToast === "function") {
             showLureiToast(
-              "Order placed, but not reached our dashboard. Please contact us with your order reference.",
+              "Order saved locally, but it could not be uploaded to the live dashboard. Please keep your order reference and contact us if it does not appear.",
               "error"
             );
           }
         });
+    } else {
+      updateLocalOrderSyncState(orderRecord.orderId, {
+        _syncPending: true,
+        _syncError: "Live Apps Script backend is unavailable.",
+      });
+      if (typeof showLureiToast === "function") {
+        showLureiToast(
+          "Order saved locally, but live dashboard sync is unavailable. Please keep your order reference.",
+          "error"
+        );
+      }
     }
 
     /* Attach the explicit Download Official Invoice handler — a real,
@@ -10434,8 +11423,8 @@ Thank you!`;
 
   const toggleWishlist = (id, productDetails) => {
     const api = window.LureiCatalogue;
-    if (!api || typeof api.isAllowlistedProductId !== "function") return;
-    if (!api.isAllowlistedProductId(id)) return;
+    if (!api || typeof api.isAddressableProductId !== "function") return;
+    if (!api.isAddressableProductId(id)) return;
     const cleanId = String(id).trim();
     const index = wishlist.findIndex((p) => String(p.id) === cleanId);
     if (index !== -1) {
@@ -10904,7 +11893,7 @@ Thank you!`;
   };
 
   /* ------------------------------------------------------------------ *
-   * 9. Data loading (Google Sheets via Apps Script; mock-first)
+   * 9. Data loading (Google Sheets via Apps Script; fail-closed)
    * ------------------------------------------------------------------ */
   /* Goes through the shared backend client rather than building its own URL, so
      there is a single place that knows the Apps Script action contract. */
@@ -10915,6 +11904,47 @@ Thank you!`;
       throw new Error("Sheets API returned no usable products.");
     }
     return products;
+  };
+
+  const CATALOGUE_LOAD_BANNER_ID = "lurei-catalogue-load-banner";
+  const dismissCatalogueLoadBanner = () => {
+    const existing = document.getElementById(CATALOGUE_LOAD_BANNER_ID);
+    if (existing) existing.remove();
+  };
+  /* Persistent, dismiss-free failure banner: a live catalogue load failure is
+     never allowed to fail silently behind a cached shelf. Retry re-runs the
+     exact live fetch + merge path. */
+  const showCatalogueLoadBanner = (message, onRetry) => {
+    dismissCatalogueLoadBanner();
+    const banner = document.createElement("div");
+    banner.id = CATALOGUE_LOAD_BANNER_ID;
+    banner.setAttribute("role", "alert");
+    banner.setAttribute("aria-live", "assertive");
+    banner.style.cssText =
+      "position:fixed;top:0;left:0;right:0;z-index:2147483000;" +
+      "display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;" +
+      "padding:12px 18px;background:#7f1d1d;color:#fff;font:600 13px/1.4 system-ui,sans-serif;" +
+      "text-align:center;box-shadow:0 4px 18px rgba(0,0,0,.28);";
+    const text = document.createElement("span");
+    text.textContent = message;
+    banner.appendChild(text);
+    if (typeof onRetry === "function") {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = "RETRY";
+      button.style.cssText =
+        "border:1px solid rgba(255,255,255,.7);background:transparent;color:#fff;" +
+        "font:700 12px/1 system-ui,sans-serif;letter-spacing:.08em;padding:8px 14px;" +
+        "border-radius:999px;cursor:pointer;";
+      button.addEventListener("click", () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        button.textContent = "RETRYING...";
+        Promise.resolve(onRetry()).catch(() => {});
+      });
+      banner.appendChild(button);
+    }
+    (document.body || document.documentElement).appendChild(banner);
   };
 
   /* ------------------------------------------------------------------ *
@@ -11024,8 +12054,10 @@ Thank you!`;
       catalogueStore.setDefaults(currentDefaults);
     }
 
-    /* Mock-first: the built-in catalogue paints before the Sheet is consulted,
-       so a slow or unconfigured backend never delays the storefront. */
+    /* Paint the verified local catalogue immediately while the live Sheet is
+       requested, so a slow backend does not block first paint. Any live load
+       failure surfaces the persistent Retry banner below instead of failing
+       silently. */
     if (isStorefront) {
       bindFilters();
       bindCollectionTools();
@@ -11053,27 +12085,67 @@ Thank you!`;
       }
     }
 
-    try {
-      const live = await fetchFromSheets();
-      if (live && live.length) {
-        /* Merge the live Sheet over the current defaults so built-in and
-           recovered pieces are never dropped, purged rows (already filtered
-           by normalizeProducts) never resurrect, and local cached images
-           survive a blank/truncated Sheets image cell. */
-        currentDefaults = mergeCatalogueDefaults(currentDefaults, live);
-        if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
-          catalogueStore.setDefaults(currentDefaults);
+    let liveLoadInFlight = null;
+    const loadLiveCatalogue = () => {
+      if (liveLoadInFlight) return liveLoadInFlight;
+      liveLoadInFlight = (async () => {
+        try {
+          const live = await fetchFromSheets();
+          if (!live || !live.length) {
+            throw new Error("Sheets API returned no usable products.");
+          }
+          /* Merge the live Sheet over the current defaults so built-in and
+             recovered pieces are never dropped, purged rows (already filtered
+             by normalizeProducts) never resurrect, and local cached images
+             survive a blank/truncated Sheets image cell. */
+          currentDefaults = mergeCatalogueDefaults(currentDefaults, live);
+          if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
+            catalogueStore.setDefaults(currentDefaults);
+          }
+          /* The storefront subscriber above re-renders; admin pages re-read
+             the store from the live-updated event below. */
+          if (isStorefront) {
+            applyCatalogue(currentDefaults);
+          }
+          dismissCatalogueLoadBanner();
+          window.LureiDebug.log("LUREÍ products loaded from Google Sheets.");
+          try {
+            window.dispatchEvent(
+              new CustomEvent("lurei-catalogue-live-updated", {
+                detail: { count: live.length },
+              })
+            );
+          } catch (dispatchError) {}
+          return { ok: true, count: live.length };
+        } catch (error) {
+          const detail = (error && error.message) || String(error || "Unknown error");
+          const message =
+            "Live catalogue could not be loaded from Google Sheets: " + detail +
+            " Showing the last verified local catalogue only.";
+          showCatalogueLoadBanner(message, () => loadLiveCatalogue());
+          if (typeof showLureiToast === "function") {
+            showLureiToast(message, "error");
+          }
+          window.LureiDebug.log("LUREÍ live catalogue load failed:", detail);
+          try {
+            window.dispatchEvent(
+              new CustomEvent("lurei-catalogue-load-failed", {
+                detail: { error: detail },
+              })
+            );
+          } catch (dispatchError) {}
+          return { ok: false, error: detail };
+        } finally {
+          liveLoadInFlight = null;
         }
-        /* The storefront subscriber above re-renders; admin pages only need
-           the store to hand the dashboard its refreshed list. */
-        if (isStorefront) {
-          applyCatalogue(currentDefaults);
-        }
-        window.LureiDebug.log("LUREÍ products loaded from Google Sheets.");
-      }
-    } catch (error) {
-      window.LureiDebug.log("LUREÍ kept fallback catalogue:", error.message);
+      })();
+      return liveLoadInFlight;
+    };
+    const initialLiveLoad = loadLiveCatalogue();
+    if (typeof window.LureiCatalogue === "object" && window.LureiCatalogue) {
+      window.LureiCatalogue.reloadLiveCatalogue = loadLiveCatalogue;
     }
+    await initialLiveLoad;
   })();
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -11486,13 +12558,11 @@ Thank you!`;
       window.location.reload();
     };
 
-    /* Customer Login tab — standard shopper session only. Admin routing
-       lives exclusively under the Admin Access tab below. */
-    const signInWithEmail = (email) => {
-      const normalizedEmail = String(email || "").trim();
-      const label = (normalizedEmail.split("@")[0] || "Guest").replace(/[._-]+/g, " ");
-      handleAuthenticated({ name: label.charAt(0).toUpperCase() + label.slice(1), email: normalizedEmail });
-    };
+    /* Customer email/password accounts have no live backend endpoint. They
+       fail closed with an explicit message instead of fabricating a local
+       session. Admin routing lives exclusively under the Admin Access tab. */
+    const CUSTOMER_AUTH_UNAVAILABLE_MESSAGE =
+      "Customer email accounts are not available yet. Please continue as a guest.";
 
     /* Raises the storefront preview UI ONLY when the backend already holds a
        server-validated admin token/session. It never fabricates auth flags. */
@@ -11518,11 +12588,6 @@ Thank you!`;
       } catch {}
       patchProfile();
       return true;
-    };
-
-    /* Create-account (mock) */
-    const createAccount = (name, email) => {
-      handleAuthenticated({ name: name || "Guest", email: email });
     };
 
     /* Tab switching */
@@ -11588,9 +12653,9 @@ Thank you!`;
         e.preventDefault();
         const email = signInEmail ? signInEmail.value.trim() : "";
         const pw = signInPw ? signInPw.value : "";
-        if (!email) return showLureiToast("Please enter your email.");
-        if (!pw) return showLureiToast("Please enter your password.");
-        signInWithEmail(email);
+        if (!email) return showLureiToast("Please enter your email.", "error");
+        if (!pw) return showLureiToast("Please enter your password.", "error");
+        return showLureiToast(CUSTOMER_AUTH_UNAVAILABLE_MESSAGE, "error");
       });
     }
 
@@ -11665,10 +12730,13 @@ Thank you!`;
         const name = createName ? createName.value.trim() : "";
         const email = createEmail ? createEmail.value.trim() : "";
         const pw = createPw ? createPw.value : "";
-        if (!name) return showLureiToast("Please enter your full name.");
-        if (!email) return showLureiToast("Please enter your email.");
-        if (!pw || pw.length < 6) return showLureiToast("Password must be at least 6 characters.");
-        createAccount(name, email);
+        if (!name) return showLureiToast("Please enter your full name.", "error");
+        if (!email) return showLureiToast("Please enter your email.", "error");
+        if (!pw || pw.length < 6) return showLureiToast("Password must be at least 6 characters.", "error");
+        return showLureiToast(
+          "Customer account creation is not available yet. Please continue as a guest.",
+          "error"
+        );
       });
     }
 
@@ -11884,7 +12952,8 @@ Thank you!`;
         }
       } catch {}
 
-      /* Sign In submit */
+      /* Sign In submit — no customer auth endpoint exists on the live
+         backend, so fail closed instead of fabricating a local session. */
       if (loginSigninForm) {
         loginSigninForm.addEventListener("submit", (event) => {
           event.preventDefault();
@@ -11893,22 +12962,14 @@ Thank you!`;
           if (!email) return showLureiToast("Please enter your email address.", "error");
           if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return showLureiToast("Please enter a valid email address.", "error");
           if (!password) return showLureiToast("Please enter your password.", "error");
-
-          try {
-            if (rememberMe && rememberMe.checked) {
-              localStorage.setItem("lurei_remember_email", email);
-            } else {
-              localStorage.removeItem("lurei_remember_email");
-            }
-            localStorage.setItem("lurei_user", JSON.stringify({ name: "Circle Member", email: email, photo: "" }));
-          } catch {}
-
-          showLureiToast("Welcome back to LUREÍ!");
-          setTimeout(() => { window.location.href = "index.html"; }, 1200);
+          showLureiToast(
+            "Customer email sign-in is not available yet. Please continue as a guest.",
+            "error"
+          );
         });
       }
 
-      /* Create Account submit */
+      /* Create Account submit — fail closed; nothing is stored locally. */
       if (loginCreateForm) {
         loginCreateForm.addEventListener("submit", (event) => {
           event.preventDefault();
@@ -11918,21 +12979,21 @@ Thank you!`;
           if (!name) return showLureiToast("Please enter your full name.", "error");
           if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return showLureiToast("Please enter a valid email address.", "error");
           if (!password || password.length < 6) return showLureiToast("Password must be at least 6 characters.", "error");
-
-          try {
-            localStorage.setItem("lurei_user", JSON.stringify({ name: name, email: email, photo: "" }));
-          } catch {}
-
-          showLureiToast("Welcome to LUREÍ Circle!");
-          setTimeout(() => { window.location.href = "index.html"; }, 1200);
+          showLureiToast(
+            "Customer account creation is not available yet. Please continue as a guest.",
+            "error"
+          );
         });
       }
 
-      /* Forgot Password (mock reset link) */
+      /* Forgot Password — no reset endpoint exists; fail closed honestly. */
       if (loginForgot) {
         loginForgot.addEventListener("click", (event) => {
           event.preventDefault();
-          showLureiToast("Password reset link sent to your email.");
+          showLureiToast(
+            "Password reset is not available because customer email accounts are not enabled.",
+            "error"
+          );
         });
       }
     }

@@ -71,6 +71,27 @@ var ORDER_HEADERS = [
   "Date",
 ];
 
+/* Confirmed Monthly Report entries live in their own "Archived Orders" tab so
+   deleting the live Orders row (the moment an order is filed) never loses the
+   sale, and a second device sees the same confirmed log. */
+var ARCHIVED_ORDER_HEADERS = [
+  "Order ID",
+  "Customer Name",
+  "Email",
+  "Phone",
+  "Items Purchased",
+  "Total Amount",
+  "Delivery Address",
+  "Status",
+  "Date",
+  "Payment",
+  "Payment Method",
+  "Requested Delivery Date",
+  "Currency",
+  "Payment Status",
+  "Completed At",
+];
+
 /* Canonical header row for the "Products" tab. The tab is created on demand
    (see ensureProductsSheet_) the first time an admin publishes a product, so
    the spreadsheet needs no manual setup. Extra catalogue fields a product
@@ -85,6 +106,21 @@ var PRODUCT_HEADERS = [
   "Description",
   "Date Added",
 ];
+
+/* Immutable, append-only backup vault for product mutations. Snapshots are
+   never overwritten or pruned by sync/cleanup; listProductBackups only reads
+   and restoreProductBackup rebuilds a Products row from one snapshot. */
+var PRODUCT_BACKUPS_HEADERS = [
+  "Snapshot ID",
+  "Timestamp",
+  "Action",
+  "Product ID",
+  "Product Title",
+  "Product JSON",
+  "Actor",
+  "Schema Version",
+];
+var PRODUCT_BACKUP_SCHEMA_VERSION_ = "1";
 
 var VERIFIED_PRODUCTS_ = {
   "1": { id: "1", title: "Aura Golden Stud", type: "earrings", category: "under-30", image: "assets/products/aura-golden-stud.jpg" },
@@ -185,7 +221,7 @@ function doPost(e) {
 function payloadFromParams_(params) {
   var payload = {};
   for (var k in params) payload[k] = params[k];
-  ["order", "product"].forEach(function (key) {
+  ["order", "product", "snapshot"].forEach(function (key) {
     if (typeof payload[key] === "string") {
       var raw = String(payload[key]).trim();
       if (raw && (raw.charAt(0) === "{" || raw.charAt(0) === "[")) {
@@ -234,6 +270,9 @@ function handleAction_(action, payload, method) {
     if (action === "orders") {
       return out_(readOrderRows_());
     }
+    if (action === "archivedOrders" || action === "listArchivedOrders") {
+      return out_(readArchivedOrderRows_());
+    }
     switch (action) {
       case "addProduct":
         return out_({ ok: true, product: addProduct_(payload.product || payload) });
@@ -270,6 +309,14 @@ function handleAction_(action, payload, method) {
         var stocked = updateStock_(payload.id, payload.stock);
         return out_({ ok: true, id: stocked.id, stock: stocked.stock });
       }
+      case "recordProductBackup":
+        return out_({ ok: true, snapshot: recordProductBackup_(payload) });
+      case "listProductBackups":
+        return out_({ ok: true, snapshots: listProductBackups_(payload) });
+      case "verifyProduct":
+        return out_({ ok: true, product: verifyProduct_(payload) });
+      case "restoreProductBackup":
+        return out_({ ok: true, restored: restoreProductBackup_(payload) });
       case "updateOrderStatus":
         return out_({ ok: true, order: updateOrderStatus_(payload.orderId, payload.status) });
       case "updateOrderPaymentStatus":
@@ -316,6 +363,30 @@ function handleAction_(action, payload, method) {
       }
       case "archiveOrder":
         return out_({ ok: true, order: archiveOrder_(payload.order || payload) });
+      case "deleteArchivedOrder": {
+        var archivedRaw =
+          payload.order && typeof payload.order === "object" ? payload.order : null;
+        var archivedId =
+          payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
+            ? payload.orderId
+            : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
+              ? payload.order_id
+              : payload.id !== undefined && payload.id !== null && payload.id !== ""
+                ? payload.id
+                : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
+                  ? payload["Order ID"]
+                  : archivedRaw
+                    ? archivedRaw.orderId || archivedRaw.order_id || archivedRaw.id || archivedRaw["Order ID"] || ""
+                    : "";
+        var deletedArchivedId = deleteArchivedOrder_(archivedId);
+        return out_({
+          status: "success",
+          deletedId: deletedArchivedId,
+          ok: true,
+          deleted: deletedArchivedId,
+          message: "Archived order deleted successfully",
+        });
+      }
       default:
         /* Unknown actions error instead of silently inserting — a mistyped
            action must never create a junk row. */
@@ -387,6 +458,55 @@ function ordersSheet_() {
   return ss_().getSheetByName("Orders") || ss_().getSheets()[0];
 }
 
+/* Null (not throw) when there is no Archived Orders tab yet — reads degrade
+   to [] instead of creating a tab just to answer a list request. */
+function archivedOrdersSheet_() {
+  var sheets = ss_().getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName() === "Archived Orders") return sheets[i];
+  }
+  return null;
+}
+
+function ensureArchivedOrdersSheet_() {
+  var sheet = archivedOrdersSheet_();
+  if (sheet) {
+    ensureArchivedOrderHeaders_(sheet);
+    return sheet;
+  }
+  var spreadsheet = ss_();
+  var sheets = spreadsheet.getSheets();
+  var insertAt = -1;
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName() === "Orders") {
+      insertAt = i + 1;
+      break;
+    }
+  }
+  try {
+    sheet =
+      insertAt > -1 && insertAt <= sheets.length
+        ? spreadsheet.insertSheet("Archived Orders", insertAt)
+        : spreadsheet.insertSheet("Archived Orders");
+  } catch (err) {
+    sheet = spreadsheet.insertSheet("Archived Orders");
+  }
+  ensureArchivedOrderHeaders_(sheet);
+  return sheet;
+}
+
+function ensureArchivedOrderHeaders_(sheet) {
+  if (!sheet) return;
+  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 1) {
+    var first = String(sheet.getRange(1, 1).getValue());
+    if (first !== "") return;
+  }
+  sheet
+    .getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length)
+    .setValues([ARCHIVED_ORDER_HEADERS]);
+  sheet.getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length).setFontWeight("bold");
+}
+
 /* Null (not throw) when there is no Products tab — reads degrade to []. */
 function productsSheet_() {
   var sheets = ss_().getSheets();
@@ -438,6 +558,54 @@ function ensureProductHeaders_(sheet) {
     .getRange(1, 1, 1, PRODUCT_HEADERS.length)
     .setValues([PRODUCT_HEADERS]);
   sheet.getRange(1, 1, 1, PRODUCT_HEADERS.length).setFontWeight("bold");
+}
+
+function backupsSheet_() {
+  var sheets = ss_().getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName() === "Product Backups") return sheets[i];
+  }
+  return null;
+}
+
+/* Get-or-create the append-only "Product Backups" tab, placed after the
+   Products tab when possible. Never deletes, clears or rewrites old rows. */
+function ensureBackupsSheet_() {
+  var sheet = backupsSheet_();
+  if (sheet) {
+    ensureBackupHeaders_(sheet);
+    return sheet;
+  }
+  var spreadsheet = ss_();
+  var sheets = spreadsheet.getSheets();
+  var insertAt = -1;
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName() === "Products") {
+      insertAt = i + 1;
+      break;
+    }
+  }
+  try {
+    sheet =
+      insertAt > -1 && insertAt <= sheets.length
+        ? spreadsheet.insertSheet("Product Backups", insertAt)
+        : spreadsheet.insertSheet("Product Backups");
+  } catch (err) {
+    sheet = spreadsheet.insertSheet("Product Backups");
+  }
+  ensureBackupHeaders_(sheet);
+  return sheet;
+}
+
+function ensureBackupHeaders_(sheet) {
+  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 1) {
+    var first = String(sheet.getRange(1, 1).getValue());
+    if (first !== "") return;
+  }
+  sheet
+    .getRange(1, 1, 1, PRODUCT_BACKUPS_HEADERS.length)
+    .setValues([PRODUCT_BACKUPS_HEADERS]);
+  sheet.getRange(1, 1, 1, PRODUCT_BACKUPS_HEADERS.length).setFontWeight("bold");
 }
 
 function requireProducts_() {
@@ -748,18 +916,115 @@ function updateDeliveryDate_(orderId, date) {
   });
 }
 
-/* The dashboard keeps the confirmed log itself; server-side filing just marks
-   the live row delivered so a re-fetch never resurrects it as pending. */
+/* Reads the confirmed Monthly Report log from the append-safe Archived Orders
+   tab. Returns [] until the first order is filed. */
+function readArchivedOrderRows_() {
+  var sheet = archivedOrdersSheet_();
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  var head = headers_(sheet);
+  if (!head.length) return [];
+  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
+  var result = [];
+  for (var i = 0; i < data.length; i++) {
+    if (String(data[i][0] === null || data[i][0] === undefined ? "" : data[i][0]).trim() === "") continue;
+    result.push(rowObject_(head, data[i]));
+  }
+  return result;
+}
+
+/* Files an order into the server-side Archived Orders tab (upsert keyed by
+   Order ID, so retries are idempotent) and, when the live row still exists,
+   marks it delivered so a stale fetch cannot resurrect it as pending. The
+   live row is deleted separately by the dashboard once this succeeds. */
 function archiveOrder_(order) {
   return withLock_(function () {
     order = order && typeof order === "object" ? order : {};
-    var orderId = pick_(order, ["orderId", "order_id", "Order ID"], "");
+    var orderId = String(
+      pick_(order, ["orderId", "order_id", "Order ID"], "") || ""
+    ).trim();
     if (!orderId) throw new Error("archiveOrder needs an orderId.");
-    var sheet = ordersSheet_();
-    var row = findOrderRow_(sheet, orderId);
-    if (!row) throw new Error("No order with id " + orderId);
-    setCellByNames_(sheet, row, ["Status", "status"], "delivered");
-    return { orderId: orderId, status: "delivered" };
+
+    var liveSheet = ordersSheet_();
+    var liveRow = findOrderRow_(liveSheet, orderId);
+    var markLiveDelivered = function () {
+      if (!liveRow) return;
+      try {
+        setCellByNames_(liveSheet, liveRow, ["Status", "status"], "delivered");
+      } catch (err) {}
+    };
+
+    var sheet = ensureArchivedOrdersSheet_();
+    var existing = findOrderRow_(sheet, orderId);
+    if (existing) {
+      markLiveDelivered();
+      var head = headers_(sheet);
+      var current = rowObject_(
+        head,
+        sheet.getRange(existing, 1, 1, head.length).getValues()[0]
+      );
+      return {
+        orderId: orderId,
+        status: String(pick_(current, ["Status"], "Completed")),
+        completedAt: String(pick_(current, ["Completed At", "completed_at"], "")),
+        alreadyArchived: true,
+      };
+    }
+
+    var items = pick_(order, ["items", "Items Purchased", "Items"], []);
+    var total = Number(
+      pick_(order, ["totalAED", "total", "totalAmount", "total_aed", "Total Amount"], 0)
+    );
+    var completedAt = String(
+      pick_(order, ["completedAt", "completed_at", "Completed At"], new Date().toISOString()) ||
+        new Date().toISOString()
+    );
+    var record = {
+      "Order ID": orderId,
+      "Customer Name": pick_(
+        order,
+        ["customerName", "Customer Name", "customer", "name"],
+        "N/A"
+      ),
+      Email: pick_(order, ["email", "Email"], "N/A"),
+      Phone: pick_(order, ["phone", "Phone"], "N/A"),
+      "Items Purchased":
+        typeof items === "object" ? JSON.stringify(items) : items === "" ? "N/A" : String(items),
+      "Total Amount": isFinite(total) ? total : 0,
+      "Delivery Address": pick_(
+        order,
+        ["address", "Delivery Address", "deliveryAddress", "Address"],
+        "N/A"
+      ),
+      Status: "Completed",
+      Date: pick_(order, ["date", "createdAt", "created_at", "Date"], new Date().toISOString()),
+      Payment: pick_(order, ["payment", "Payment"], ""),
+      "Payment Method": pick_(order, ["paymentMethod", "payment_method", "Payment Method"], ""),
+      "Requested Delivery Date": pick_(
+        order,
+        ["requestedDeliveryDate", "requested_delivery_date", "Requested Delivery Date"],
+        ""
+      ),
+      Currency: pick_(order, ["currencyAtOrder", "currency", "Currency"], ""),
+      "Payment Status": pick_(order, ["paymentStatus", "payment_status", "Payment Status"], ""),
+      "Completed At": completedAt,
+    };
+    appendByHeaders_(sheet, record);
+    SpreadsheetApp.flush();
+    markLiveDelivered();
+    return { orderId: orderId, status: "Completed", completedAt: completedAt };
+  });
+}
+
+function deleteArchivedOrder_(orderId) {
+  return withLock_(function () {
+    var raw = String(orderId === undefined || orderId === null ? "" : orderId).trim();
+    if (!raw) throw new Error("deleteArchivedOrder needs an orderId.");
+    var sheet = archivedOrdersSheet_();
+    var row = sheet ? findOrderRow_(sheet, raw) : null;
+    if (!row) throw new Error("No order with id " + raw + " in archived orders.");
+    sheet.deleteRow(row);
+    SpreadsheetApp.flush();
+    return raw;
   });
 }
 
@@ -934,6 +1199,74 @@ function canonicalVerifiedImage_(value) {
   return row ? row.image : "";
 }
 
+function extractProductId_(row) {
+  var idNames = ["id", "ID", "product_id", "Product ID", "ProductID", "productId"];
+  for (var i = 0; i < idNames.length; i++) {
+    var value = row[idNames[i]];
+    if (value !== undefined && value !== null && String(value).trim() !== "") {
+      return { hasId: true, rawId: String(value).trim() };
+    }
+  }
+  return { hasId: false, rawId: "" };
+}
+
+/* Admin-created products must use an integer id above the verified range
+   (1..52). Gaps inside 1..52 (41, 47) remain reserved/rejected. */
+function parseAdminProductId_(value) {
+  if (value === null || value === undefined) return null;
+  var key = String(value).trim();
+  if (!/^\d+$/.test(key) || key.length > 12) return null;
+  var num = Number(key);
+  if (!isFinite(num) || Math.floor(num) !== num || num <= 52) return null;
+  if (String(num) !== key) return null;
+  return key;
+}
+
+var ADMIN_PRODUCT_TYPES_ = {
+  earrings: true, earring: true, rings: true, ring: true,
+  necklaces: true, necklace: true, bracelets: true, bracelet: true,
+  watches: true, watch: true,
+};
+
+function isAllowedAdminProductType_(value) {
+  var text = String(value === null || value === undefined ? "" : value).trim();
+  if (!text) return false;
+  if (ADMIN_PRODUCT_TYPES_[text.toLowerCase()]) return true;
+  /* The editor stores custom category/type tabs as UPPERCASE keys. */
+  return /^[A-Z0-9][A-Z0-9 _-]{1,39}$/.test(text);
+}
+
+function isAllowedAdminProductCategory_(value, typeText) {
+  var text = String(value === null || value === undefined ? "" : value).trim();
+  if (!text) return true;
+  var key = text.toLowerCase();
+  if (["under-30", "under-50", "under-100", "under-150"].indexOf(key) !== -1) return true;
+  if (typeText && key === String(typeText).trim().toLowerCase()) return true;
+  return isAllowedAdminProductType_(text);
+}
+
+/* A safe image candidate for the Products tab: a canonical verified path, a
+   complete Base64 data URL that fits the Sheets cell cap, or a plain HTTPS
+   URL. Dead folders, relative junk paths and inline scripts are rejected. */
+function isSafeProductImageValue_(value) {
+  if (typeof value !== "string") return false;
+  var text = value.trim();
+  if (!text) return false;
+  if (canonicalVerifiedImage_(text)) return true;
+  var dataMatch = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(text);
+  if (dataMatch) {
+    if (text.length > SHEETS_TEXT_LIMIT) return false;
+    var payload = dataMatch[1];
+    if (payload.length < 64 || payload.length % 4 === 1) return false;
+    if (payload.indexOf("=") !== -1 && payload.length % 4 !== 0) return false;
+    return true;
+  }
+  if (text.length <= 2048 && /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?(?:[\/?#][^\s"'<>]*)?$/i.test(text)) {
+    return true;
+  }
+  return false;
+}
+
 function collectProductImageCandidates_(row) {
   if (!row || typeof row !== "object" || Array.isArray(row)) return [];
   var candidates = [];
@@ -986,6 +1319,33 @@ function resolveVerifiedRow_(row) {
   return null;
 }
 
+/* Resolves a payload/row to either a verified allowlist row or an
+   admin-created product (integer id > 52). Returns
+   { kind: "verified"|"admin", id, verified }. */
+function resolveProductRef_(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+  var ex = extractProductId_(row);
+  if (ex.hasId) {
+    return resolveProductRefById_(ex.rawId);
+  }
+  var candidates = collectProductImageCandidates_(row);
+  for (var c = 0; c < candidates.length; c++) {
+    var found = verifiedRowByImage_(candidates[c]);
+    if (found) return { kind: "verified", id: String(found.id), verified: found };
+  }
+  return null;
+}
+
+function resolveProductRefById_(id) {
+  if (id === null || id === undefined) return null;
+  var raw = String(id).trim();
+  var verified = verifiedRowById_(raw);
+  if (verified) return { kind: "verified", id: String(verified.id), verified: verified };
+  var adminId = parseAdminProductId_(raw);
+  if (adminId) return { kind: "admin", id: adminId, verified: null };
+  return null;
+}
+
 function parseCataloguePrice_(value) {
   if (value === null || value === undefined || value === "") return null;
   var num = null;
@@ -1029,107 +1389,183 @@ function parseCatalogueStock_(value) {
 /* Full server-side schema + allowlist gate for a Products row/payload.
    Returns { ok: true, product } with canonical identity fields, or
    { ok: false, error } with the rejection reason. */
-function validateProductRecord_(row, verified) {
-  if (!row || typeof row !== "object" || Array.isArray(row)) {
-    return { ok: false, error: "malformed product record" };
-  }
-  if (!verified) {
-    return { ok: false, error: "product is not in the verified catalogue" };
-  }
-  var junkReason = sheetsJunkReason_(row);
-  if (junkReason) return { ok: false, error: junkReason };
-
-  var title = sheetProductTitle_(row);
-  if (!title) return { ok: false, error: "missing product title" };
-  if (sheetNormalizeTitle_(title) !== sheetNormalizeTitle_(verified.title)) {
-    return { ok: false, error: "title does not match verified product " + verified.id };
-  }
-
-  var rawType = pick_(row, ["type", "Type", "kind"], "");
-  var typeText = String(rawType === null || rawType === undefined ? "" : rawType).trim();
-  if (typeText && typeText.toLowerCase() !== String(verified.type).toLowerCase()) {
-    return { ok: false, error: "type not in verified catalogue for product " + verified.id };
-  }
-
-  var rawCategory = pick_(row, ["category", "Category", "filter"], "");
-  var categoryText = String(
-    rawCategory === null || rawCategory === undefined ? "" : rawCategory
-  ).trim();
-  if (categoryText) {
-    var categoryKey = categoryText.toLowerCase();
-    if (
-      categoryKey !== String(verified.category).toLowerCase() &&
-      categoryKey !== String(verified.type).toLowerCase()
-    ) {
-      return { ok: false, error: "category not in verified catalogue for product " + verified.id };
-    }
-  }
-
-  var imageCandidates = collectProductImageCandidates_(row);
-  for (var c = 0; c < imageCandidates.length; c++) {
-    var imageRow = verifiedRowByImage_(imageCandidates[c]);
-    if (!imageRow) {
-      return { ok: false, error: "unverified product image path: " + imageCandidates[c] };
-    }
-    if (String(imageRow.id) !== String(verified.id)) {
-      return { ok: false, error: "product image does not belong to verified product " + verified.id };
-    }
-  }
-
-  var price = parseCataloguePrice_(pick_(row, ["price", "Price", "Price (AED)"], ""));
-  if (price === null) {
-    return { ok: false, error: "invalid or extreme product price" };
-  }
-
-  var stockParsed = parseCatalogueStock_(
-    pick_(row, ["stock", "Stock", "stockCount", "Stock Count", "quantity", "Quantity"], "")
-  );
-  if (!stockParsed.ok) return { ok: false, error: "malformed stock value" };
-
+function parseOutOfStockFlag_(row) {
   var rawOut = pick_(
     row,
     ["outOfStock", "Out Of Stock", "Out of Stock", "OutOfStock", "out_of_stock"],
     false
   );
-  var outOfStock = false;
-  if (rawOut === true) {
-    outOfStock = true;
-  } else if (rawOut === false || rawOut === null || rawOut === undefined || rawOut === "") {
-    outOfStock = false;
-  } else {
-    var outKey = String(rawOut).trim().toLowerCase();
-    if (outKey === "true") outOfStock = true;
-    else if (outKey === "false") outOfStock = false;
-    else return { ok: false, error: "malformed out-of-stock flag" };
+  if (rawOut === true) return { ok: true, value: true };
+  if (rawOut === false || rawOut === null || rawOut === undefined || rawOut === "") {
+    return { ok: true, value: false };
+  }
+  var outKey = String(rawOut).trim().toLowerCase();
+  if (outKey === "true") return { ok: true, value: true };
+  if (outKey === "false") return { ok: true, value: false };
+  return { ok: false, value: false };
+}
+
+function validateProductRecord_(row, ref) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) {
+    return { ok: false, error: "malformed product record" };
+  }
+  if (!ref) ref = resolveProductRef_(row);
+  if (!ref) {
+    return { ok: false, error: "product is not in the verified catalogue" };
+  }
+  var kind = ref.kind || (ref.verified || (ref.title && ref.image && ref.type) ? "verified" : "");
+  if (kind === "verified") {
+    var verified = ref.verified || ref;
+    var verifiedJunk = sheetsJunkReason_(row);
+    if (verifiedJunk) return { ok: false, error: verifiedJunk };
+
+    var title = sheetProductTitle_(row);
+    if (!title) return { ok: false, error: "missing product title" };
+    if (sheetNormalizeTitle_(title) !== sheetNormalizeTitle_(verified.title)) {
+      return { ok: false, error: "title does not match verified product " + verified.id };
+    }
+
+    var rawType = pick_(row, ["type", "Type", "kind"], "");
+    var typeText = String(rawType === null || rawType === undefined ? "" : rawType).trim();
+    if (typeText && typeText.toLowerCase() !== String(verified.type).toLowerCase()) {
+      return { ok: false, error: "type not in verified catalogue for product " + verified.id };
+    }
+
+    var rawCategory = pick_(row, ["category", "Category", "filter"], "");
+    var categoryText = String(
+      rawCategory === null || rawCategory === undefined ? "" : rawCategory
+    ).trim();
+    if (categoryText) {
+      var categoryKey = categoryText.toLowerCase();
+      if (
+        categoryKey !== String(verified.category).toLowerCase() &&
+        categoryKey !== String(verified.type).toLowerCase()
+      ) {
+        return { ok: false, error: "category not in verified catalogue for product " + verified.id };
+      }
+    }
+
+    var imageCandidates = collectProductImageCandidates_(row);
+    for (var c = 0; c < imageCandidates.length; c++) {
+      var imageRow = verifiedRowByImage_(imageCandidates[c]);
+      if (imageRow) {
+        if (String(imageRow.id) !== String(verified.id)) {
+          return { ok: false, error: "product image does not belong to verified product " + verified.id };
+        }
+      } else if (!isSafeProductImageValue_(imageCandidates[c])) {
+        return { ok: false, error: "unverified product image path: " + imageCandidates[c] };
+      }
+    }
+
+    var price = parseCataloguePrice_(pick_(row, ["price", "Price", "Price (AED)"], ""));
+    if (price === null) {
+      return { ok: false, error: "invalid or extreme product price" };
+    }
+
+    var stockParsed = parseCatalogueStock_(
+      pick_(row, ["stock", "Stock", "stockCount", "Stock Count", "quantity", "Quantity"], "")
+    );
+    if (!stockParsed.ok) return { ok: false, error: "malformed stock value" };
+
+    var outParsed = parseOutOfStockFlag_(row);
+    if (!outParsed.ok) return { ok: false, error: "malformed out-of-stock flag" };
+
+    var description = safeSheetText_(pick_(row, ["description", "Description", "desc"], ""));
+    var badge = safeSheetText_(pick_(row, ["badge", "Badge", "tag"], ""));
+    var dateAdded = pick_(row, ["dateAdded", "Date Added", "date_added", "Added"], null);
+
+    return {
+      ok: true,
+      product: {
+        id: String(verified.id),
+        title: verified.title,
+        price: price,
+        category: verified.category,
+        type: verified.type,
+        image: verified.image,
+        images: [verified.image],
+        description: description,
+        badge: badge,
+        stock: stockParsed.value,
+        outOfStock: outParsed.value,
+        dateAdded: dateAdded,
+      },
+    };
   }
 
-  var description = safeSheetText_(pick_(row, ["description", "Description", "desc"], ""));
-  var badge = safeSheetText_(pick_(row, ["badge", "Badge", "tag"], ""));
-  var dateAdded = pick_(row, ["dateAdded", "Date Added", "date_added", "Added"], null);
+  /* Admin-created catalogue product (integer id > 52). Schema/purity gates
+     still apply, and every supplied image must be a safe complete value. */
+  var adminId = parseAdminProductId_(ref.id);
+  if (!adminId) return { ok: false, error: "invalid product id" };
+  var adminJunk = sheetsJunkReason_(row);
+  if (adminJunk) return { ok: false, error: adminJunk };
+
+  var adminTitle = sheetProductTitle_(row);
+  if (!adminTitle) return { ok: false, error: "missing product title" };
+  if (adminTitle.length > 200) return { ok: false, error: "product title is too long" };
+
+  var adminTypeRaw = pick_(row, ["type", "Type", "kind", "Category", "category"], "");
+  var adminType = String(adminTypeRaw === null || adminTypeRaw === undefined ? "" : adminTypeRaw).trim();
+  if (!isAllowedAdminProductType_(adminType)) {
+    return { ok: false, error: "invalid product type" };
+  }
+
+  var adminCategoryRaw = pick_(row, ["category", "Category", "filter"], "");
+  var adminCategory = String(
+    adminCategoryRaw === null || adminCategoryRaw === undefined ? "" : adminCategoryRaw
+  ).trim();
+  if (!isAllowedAdminProductCategory_(adminCategory, adminType)) {
+    return { ok: false, error: "invalid product category" };
+  }
+
+  var adminPrice = parseCataloguePrice_(pick_(row, ["price", "Price", "Price (AED)"], ""));
+  if (adminPrice === null) return { ok: false, error: "invalid or extreme product price" };
+
+  var adminStock = parseCatalogueStock_(
+    pick_(row, ["stock", "Stock", "stockCount", "Stock Count", "quantity", "Quantity"], "")
+  );
+  if (!adminStock.ok) return { ok: false, error: "malformed stock value" };
+
+  var adminOut = parseOutOfStockFlag_(row);
+  if (!adminOut.ok) return { ok: false, error: "malformed out-of-stock flag" };
+
+  var adminCandidates = collectProductImageCandidates_(row);
+  var adminImages = [];
+  var adminPrimary = "";
+  for (var a = 0; a < adminCandidates.length; a++) {
+    var candidate = adminCandidates[a];
+    if (!isSafeProductImageValue_(candidate)) {
+      return { ok: false, error: "unsafe product image path: " + candidate };
+    }
+    var normalizedImage = canonicalVerifiedImage_(candidate) || candidate;
+    if (normalizedImage.length > SHEETS_TEXT_LIMIT) continue;
+    if (adminImages.indexOf(normalizedImage) === -1) adminImages.push(normalizedImage);
+    if (!adminPrimary) adminPrimary = normalizedImage;
+  }
 
   return {
     ok: true,
     product: {
-      id: String(verified.id),
-      title: verified.title,
-      price: price,
-      category: verified.category,
-      type: verified.type,
-      image: verified.image,
-      images: [verified.image],
-      description: description,
-      badge: badge,
-      stock: stockParsed.value,
-      outOfStock: outOfStock,
-      dateAdded: dateAdded,
+      id: adminId,
+      title: adminTitle,
+      price: adminPrice,
+      category: adminCategory || adminType,
+      type: adminType,
+      image: adminPrimary,
+      images: adminImages,
+      description: safeSheetText_(pick_(row, ["description", "Description", "desc"], "")),
+      badge: safeSheetText_(pick_(row, ["badge", "Badge", "tag"], "")),
+      stock: adminStock.value,
+      outOfStock: adminOut.value,
+      dateAdded: pick_(row, ["dateAdded", "Date Added", "date_added", "Added"], null),
     },
   };
 }
 
 function isUsableProductRow_(row) {
-  var verified = resolveVerifiedRow_(row);
-  if (!verified) return false;
-  return validateProductRecord_(row, verified).ok;
+  var ref = resolveProductRef_(row);
+  if (!ref) return false;
+  return validateProductRecord_(row, ref).ok;
 }
 
 function readProducts_() {
@@ -1150,9 +1586,9 @@ function readProducts_() {
     }
     if (blank) continue;
     var row = rowObject_(head, data[i]);
-    var verified = resolveVerifiedRow_(row);
-    if (!verified) continue;
-    var checked = validateProductRecord_(row, verified);
+    var ref = resolveProductRef_(row);
+    if (!ref) continue;
+    var checked = validateProductRecord_(row, ref);
     if (!checked.ok) continue;
     var idKey = String(checked.product.id);
     if (seen[idKey]) continue;
@@ -1275,11 +1711,11 @@ function addProduct_(product) {
     if (!product || typeof product !== "object" || Array.isArray(product)) {
       throw new Error("addProduct rejected (malformed product record).");
     }
-    var verified = resolveVerifiedRow_(product);
-    if (!verified) {
+    var ref = resolveProductRef_(product);
+    if (!ref) {
       throw new Error("addProduct rejected (product is not in the verified catalogue).");
     }
-    var checked = validateProductRecord_(product, verified);
+    var checked = validateProductRecord_(product, ref);
     if (!checked.ok) {
       throw new Error("addProduct rejected (" + checked.error + ").");
     }
@@ -1336,16 +1772,16 @@ function deleteProduct_(id) {
   return withLock_(function () {
     var raw = String(id === undefined || id === null ? "" : id).trim();
     if (!raw) throw new Error("deleteProduct needs an id.");
-    var verified = verifiedRowById_(raw);
-    if (!verified) {
-      throw new Error("deleteProduct rejected: product is not in the verified catalogue.");
+    var ref = resolveProductRefById_(raw);
+    if (!ref) {
+      throw new Error("deleteProduct rejected: product id is not addressable.");
     }
     var sheet = requireProducts_();
-    var row = findProductRow_(sheet, verified.id);
-    if (!row) throw new Error("No product with id " + verified.id);
+    var row = findProductRow_(sheet, ref.id);
+    if (!row) throw new Error("No product with id " + ref.id);
     sheet.deleteRow(row);
     SpreadsheetApp.flush();
-    return verified.id;
+    return ref.id;
   });
 }
 
@@ -1354,11 +1790,11 @@ function updateProduct_(product) {
     if (!product || typeof product !== "object" || Array.isArray(product)) {
       throw new Error("updateProduct rejected (malformed product record).");
     }
-    var verified = resolveVerifiedRow_(product);
-    if (!verified) {
+    var ref = resolveProductRef_(product);
+    if (!ref) {
       throw new Error("updateProduct rejected: product is not in the verified catalogue.");
     }
-    var id = String(verified.id);
+    var id = String(ref.id);
     var sheet = requireProducts_();
     var row = findProductRow_(sheet, id);
     if (!row) throw new Error("No product with id " + id);
@@ -1400,7 +1836,7 @@ function updateProduct_(product) {
         }
       }
     }
-    var checked = validateProductRecord_(proposed, verified);
+    var checked = validateProductRecord_(proposed, ref);
     if (!checked.ok) {
       throw new Error("updateProduct rejected (" + checked.error + ").");
     }
@@ -1421,17 +1857,17 @@ function updateProduct_(product) {
 function updateStock_(id, stock) {
   return withLock_(function () {
     if (id === undefined || id === null || id === "") throw new Error("updateStock needs an id.");
-    var verified = verifiedRowById_(id);
-    if (!verified) {
-      throw new Error("updateStock rejected: product is not in the verified catalogue.");
+    var ref = resolveProductRefById_(id);
+    if (!ref) {
+      throw new Error("updateStock rejected: product id is not addressable.");
     }
     var parsed = parseCatalogueStock_(stock);
     if (!parsed.ok || parsed.value === null) {
       throw new Error("Stock must be an integer between 0 and 1000000.");
     }
     var sheet = requireProducts_();
-    var row = findProductRow_(sheet, verified.id);
-    if (!row) throw new Error("No product with id " + verified.id);
+    var row = findProductRow_(sheet, ref.id);
+    if (!row) throw new Error("No product with id " + ref.id);
     if (columnByNames_(sheet, ["Stock", "Stock Count", "quantity", "Qty", "inventory"]) === -1) {
       ensureProductColumn_(sheet, "Stock");
     }
@@ -1455,7 +1891,317 @@ function updateStock_(id, stock) {
     ) {
       throw new Error("No stock column on the Products sheet.");
     }
-    return { id: verified.id, stock: parsed.value };
+    return { id: ref.id, stock: parsed.value };
+  });
+}
+
+/* ============================ product backups =========================== */
+
+/* Keep a snapshot cell within the 45k Sheets cell cap: Base64 photos live
+   locally/IndexedDB (system of record) and are dropped from the metadata JSON
+   rather than truncated into broken-image poison. */
+function serializeBackupProduct_(product) {
+  var source = product && typeof product === "object" && !Array.isArray(product) ? product : {};
+  var clone = {};
+  for (var key in source) {
+    if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
+    var value = source[key];
+    if (typeof value === "string") {
+      if (/^data:image\//i.test(value.trim())) {
+        clone[key] = "";
+      } else {
+        clone[key] = value.length > SHEETS_TEXT_LIMIT ? "" : value;
+      }
+    } else if (Array.isArray(value)) {
+      clone[key] = value
+        .map(function (item) {
+          if (typeof item !== "string") return item;
+          if (/^data:image\//i.test(item.trim())) return "";
+          return item.length > SHEETS_TEXT_LIMIT ? "" : item;
+        })
+        .filter(function (item) {
+          return item !== "";
+        });
+    } else {
+      clone[key] = value;
+    }
+  }
+  var text = "";
+  try {
+    text = JSON.stringify(clone);
+  } catch (err) {
+    text = "";
+  }
+  if (text.length > SHEETS_TEXT_LIMIT) {
+    var minimal = {
+      id: clone.id,
+      title: clone.title,
+      price: clone.price,
+      category: clone.category,
+      type: clone.type,
+      description: typeof clone.description === "string" ? clone.description.slice(0, 2000) : "",
+      badge: typeof clone.badge === "string" ? clone.badge.slice(0, 200) : "",
+      stock: clone.stock,
+      outOfStock: clone.outOfStock,
+      dateAdded: clone.dateAdded,
+      image: typeof clone.image === "string" && clone.image.length <= 2048 ? clone.image : "",
+      images: Array.isArray(clone.images)
+        ? clone.images.filter(function (item) {
+            return typeof item === "string" && item.length <= 2048;
+          })
+        : [],
+    };
+    try {
+      text = JSON.stringify(minimal);
+    } catch (err2) {
+      text = "";
+    }
+  }
+  return safeSheetText_(text);
+}
+
+function parseBackupProductJson_(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    var parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function backupRowToSnapshot_(head, values) {
+  var row = rowObject_(head, values);
+  var snapshot = {
+    snapshotId: String(pick_(row, ["Snapshot ID", "snapshotId", "id"], "")).trim(),
+    timestamp: String(pick_(row, ["Timestamp", "timestamp", "createdAt"], "")).trim(),
+    action: String(pick_(row, ["Action", "action"], "")).trim(),
+    productId: String(pick_(row, ["Product ID", "productId"], "")).trim(),
+    productTitle: String(pick_(row, ["Product Title", "productTitle", "title"], "")).trim(),
+    product: parseBackupProductJson_(pick_(row, ["Product JSON", "productJson", "product"], "")),
+    actor: String(pick_(row, ["Actor", "actor"], "")).trim(),
+    schemaVersion: String(pick_(row, ["Schema Version", "schemaVersion"], PRODUCT_BACKUP_SCHEMA_VERSION_)).trim(),
+  };
+  return snapshot;
+}
+
+/* Append-only: a snapshot id that already exists is returned verbatim and
+   never overwritten; every new call appends a new immutable row. */
+function recordProductBackup_(payload) {
+  return withLock_(function () {
+    payload = payload && typeof payload === "object" ? payload : {};
+    var snap =
+      payload.snapshot && typeof payload.snapshot === "object" && !Array.isArray(payload.snapshot)
+        ? payload.snapshot
+        : payload;
+    var product = parseBackupProductJson_(
+      snap.product !== undefined ? snap.product : payload.product
+    );
+    if (!product) {
+      /* Some callers pass the product fields flat alongside `action`. */
+      if (snap.id !== undefined || snap.title !== undefined) {
+        product = {};
+        var copyKeys = [
+          "id", "title", "price", "category", "type", "image", "images",
+          "description", "badge", "stock", "outOfStock", "dateAdded",
+        ];
+        for (var k = 0; k < copyKeys.length; k++) {
+          var ck = copyKeys[k];
+          if (snap[ck] !== undefined) product[ck] = snap[ck];
+        }
+      }
+    }
+    if (!product || typeof product !== "object" || Array.isArray(product)) {
+      throw new Error("recordProductBackup requires a product snapshot.");
+    }
+    if (product.image && !isSafeProductImageValue_(product.image)) delete product.image;
+    if (Array.isArray(product.images)) {
+      product.images = product.images.filter(function (src) {
+        return typeof src === "string" && !src.trim() ? false : isSafeProductImageValue_(src);
+      });
+    }
+    var action = String(pick_(snap, ["action", "Action"], payload.action || "")).trim() || "snapshot";
+    var productId = String(
+      pick_(snap, ["productId", "product_id", "Product ID"], product.id !== undefined ? product.id : "")
+    ).trim();
+    var productTitle = String(
+      pick_(snap, ["productTitle", "product_title", "Product Title"], product.title !== undefined ? product.title : "")
+    ).trim();
+    var snapshotId = String(
+      pick_(snap, ["snapshotId", "snapshot_id", "Snapshot ID"], pick_(payload, ["snapshotId", "snapshot_id"], ""))
+    ).trim();
+    if (!snapshotId) {
+      snapshotId =
+        "BK-" + Date.now() + "-" + String(Math.floor(1000 + Math.random() * 9000));
+    }
+    var timestamp = String(pick_(snap, ["timestamp", "createdAt", "Timestamp"], "")).trim() || new Date().toISOString();
+    var actor = String(pick_(snap, ["actor", "Actor"], payload.actor || "admin")).trim() || "admin";
+    var schemaVersion = String(
+      pick_(snap, ["schemaVersion", "Schema Version"], PRODUCT_BACKUP_SCHEMA_VERSION_)
+    ).trim() || PRODUCT_BACKUP_SCHEMA_VERSION_;
+
+    var sheet = ensureBackupsSheet_();
+    var head = headers_(sheet);
+    if (!head.length) {
+      ensureBackupHeaders_(sheet);
+      head = headers_(sheet);
+    }
+    var existingRow = findRowBy_(sheet, "Snapshot ID", snapshotId);
+    if (existingRow) {
+      return backupRowToSnapshot_(
+        head,
+        sheet.getRange(existingRow, 1, 1, head.length).getValues()[0]
+      );
+    }
+    var record = {};
+    record["Snapshot ID"] = snapshotId;
+    record["Timestamp"] = timestamp;
+    record["Action"] = action;
+    record["Product ID"] = productId;
+    record["Product Title"] = productTitle;
+    record["Product JSON"] = serializeBackupProduct_(product);
+    record["Actor"] = actor;
+    record["Schema Version"] = schemaVersion;
+    appendByHeaders_(sheet, record);
+    SpreadsheetApp.flush();
+    var lastRow = findRowBy_(sheet, "Snapshot ID", snapshotId);
+    if (lastRow) {
+      return backupRowToSnapshot_(
+        head,
+        sheet.getRange(lastRow, 1, 1, head.length).getValues()[0]
+      );
+    }
+    return {
+      snapshotId: snapshotId,
+      timestamp: timestamp,
+      action: action,
+      productId: productId,
+      productTitle: productTitle,
+      product: product,
+      actor: actor,
+      schemaVersion: schemaVersion,
+    };
+  });
+}
+
+function listProductBackups_(payload) {
+  payload = payload && typeof payload === "object" ? payload : {};
+  var sheet = backupsSheet_();
+  if (!sheet || sheet.getLastRow() < 1) return [];
+  var head = headers_(sheet);
+  if (!head.length) return [];
+  var lastRow = sheet.getLastRow();
+  var filterId = String(pick_(payload, ["productId", "product_id", "id"], "")).trim();
+  var result = [];
+  if (lastRow >= 2) {
+    var data = sheet.getRange(2, 1, lastRow - 1, head.length).getValues();
+    for (var i = 0; i < data.length; i++) {
+      var snapshot = backupRowToSnapshot_(head, data[i]);
+      if (!snapshot.snapshotId) continue;
+      if (filterId && snapshot.productId !== filterId) continue;
+      result.push(snapshot);
+    }
+  }
+  return result;
+}
+
+function verifyProduct_(payload) {
+  payload = payload && typeof payload === "object" ? payload : {};
+  var rawId = pick_(payload, ["id", "productId", "product_id", "Product ID"], "");
+  if ((rawId === "" || rawId === null || rawId === undefined) && payload.product) {
+    var nested = extractProductId_(payload.product);
+    if (nested.hasId) rawId = nested.rawId;
+  }
+  var raw = String(rawId === null || rawId === undefined ? "" : rawId).trim();
+  if (!raw) throw new Error("verifyProduct needs an id.");
+  var ref = resolveProductRefById_(raw);
+  if (!ref) throw new Error("verifyProduct rejected: product id is not addressable.");
+  var sheet = productsSheet_();
+  if (!sheet) throw new Error("No product with id " + ref.id);
+  var row = findProductRow_(sheet, ref.id);
+  if (!row) throw new Error("No product with id " + ref.id);
+  var head = headers_(sheet);
+  var rowObj = rowObject_(head, sheet.getRange(row, 1, 1, head.length).getValues()[0]);
+  var checked = validateProductRecord_(rowObj, ref);
+  if (!checked.ok) {
+    throw new Error("Product verification failed for id " + ref.id + " (" + checked.error + ").");
+  }
+  return checked.product;
+}
+
+function restoreProductBackup_(payload) {
+  return withLock_(function () {
+    payload = payload && typeof payload === "object" ? payload : {};
+    var nested =
+      payload.snapshot && typeof payload.snapshot === "object" && !Array.isArray(payload.snapshot)
+        ? payload.snapshot
+        : null;
+    var snapshotId = String(
+      pick_(payload, ["snapshotId", "snapshot_id", "id", "Snapshot ID"], "") ||
+        (nested ? pick_(nested, ["snapshotId", "snapshot_id", "id", "Snapshot ID"], "") : "")
+    ).trim();
+    if (!snapshotId) throw new Error("restoreProductBackup needs a snapshotId.");
+    var sheet = backupsSheet_();
+    if (!sheet) throw new Error("Backup snapshot not found: " + snapshotId);
+    var head = headers_(sheet);
+    var row = findRowBy_(sheet, "Snapshot ID", snapshotId);
+    if (!row) throw new Error("Backup snapshot not found: " + snapshotId);
+    var snapshot = backupRowToSnapshot_(head, sheet.getRange(row, 1, 1, head.length).getValues()[0]);
+    var product = parseBackupProductJson_(snapshot.product);
+    if (!product) throw new Error("Backup snapshot has no valid product JSON: " + snapshotId);
+    if (product.id === undefined || product.id === null || String(product.id).trim() === "") {
+      product.id = snapshot.productId;
+    }
+    if (!product.title && snapshot.productTitle) product.title = snapshot.productTitle;
+    var ref = resolveProductRef_(product);
+    if (!ref) {
+      throw new Error("Backup snapshot product id is not addressable: " + snapshotId);
+    }
+    var checked = validateProductRecord_(product, ref);
+    if (!checked.ok) {
+      throw new Error("Backup snapshot failed validation (" + checked.error + ").");
+    }
+    var canonical = checked.product;
+    var productsSheet = ensureProductsSheet_();
+    var record = buildProductRow_(canonical);
+    var extras = ["Type", "Badge", "Stock", "Out Of Stock", "Images"];
+    for (var i = 0; i < extras.length; i++) {
+      var extraValue = record[extras[i]];
+      if (extraValue === undefined || extraValue === null || extraValue === "") continue;
+      ensureProductColumn_(productsSheet, extras[i]);
+    }
+    var writeHead = headers_(productsSheet);
+    if (!writeHead.length) {
+      ensureProductHeaders_(productsSheet);
+      writeHead = headers_(productsSheet);
+    }
+    var valuesRow = writeHead.map(function (h) {
+      var value = matchRecordKey_(record, h);
+      return value === undefined || value === null ? "" : safeSheetValue_(value);
+    });
+    var existingRow = findProductRow_(productsSheet, canonical.id);
+    if (existingRow) {
+      productsSheet.getRange(existingRow, 1, 1, writeHead.length).setValues([valuesRow]);
+    } else {
+      productsSheet.appendRow(valuesRow);
+      existingRow = productsSheet.getLastRow();
+    }
+    SpreadsheetApp.flush();
+    var storedRow = rowObject_(
+      writeHead,
+      productsSheet.getRange(existingRow, 1, 1, writeHead.length).getValues()[0]
+    );
+    var verifiedStored = validateProductRecord_(storedRow, ref);
+    if (!verifiedStored.ok) {
+      throw new Error(
+        "Restored product failed persistence verification (" + verifiedStored.error + ")."
+      );
+    }
+    return {
+      snapshotId: snapshotId,
+      product: verifiedStored.product,
+    };
   });
 }
 

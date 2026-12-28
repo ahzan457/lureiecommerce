@@ -1769,6 +1769,39 @@
               <p class="empty__text" id="log-empty-text">Press <strong>Add to Monthly Report</strong> on any order and it is filed here<br />with its customer, items, price and delivery date.</p>
             </div>
           </div>
+
+          <div class="panel" id="report-live-panel">
+            <div class="panel__head">
+              <div>
+                <h2 class="panel__title">Live / Unfiled Storefront Orders</h2>
+                <p class="panel__hint" id="log-live-hint">Storefront orders not yet added to the Monthly Report — not counted as confirmed revenue.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="archive-table">
+                <thead>
+                  <tr>
+                    <th scope="col">Order ID</th>
+                    <th scope="col">Customer</th>
+                    <th scope="col">Items Purchased</th>
+                    <th scope="col" id="th-total-currency-report-live">Total AED</th>
+                    <th scope="col">Delivery Date</th>
+                    <th scope="col">Ordered</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="report-live-body"></tbody>
+              </table>
+            </div>
+            <div class="empty hidden" id="report-live-empty">
+              <div class="empty__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M6 7l1 13a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1l1-13"></path></svg>
+              </div>
+              <p class="empty__title">No unfiled orders</p>
+              <p class="empty__text" id="report-live-empty-text">New storefront orders appear here as soon as they are placed. Add one to the Monthly Report to count it as confirmed revenue.</p>
+            </div>
+          </div>
         </section>
 
         <!-- ---------- Analytics ---------- -->
@@ -2002,6 +2035,72 @@
               </div>
               <p class="empty__title">The bin is empty</p>
               <p class="empty__text">Deleting a product from the storefront editor moves it here with its full A-to-Z record — restore or permanently delete it from this panel.</p>
+            </div>
+          </div>
+
+          <div class="panel" id="vault-sync-panel">
+            <div class="panel__head">
+              <div>
+                <h2 class="panel__title">Live Sync Queue</h2>
+                <p class="panel__hint" id="vault-sync-hint">Every Add, Edit, Remove and OUT OF STOCK change is backed up first and verified on the live server.</p>
+              </div>
+              <div style="display:flex;gap:0.6rem;">
+                <button class="nav-link" type="button" id="vault-sync-retry" style="width:auto;">
+                  Retry Live Sync
+                </button>
+              </div>
+            </div>
+            <p class="panel__hint" id="vault-sync-status" role="status" aria-live="polite">No pending live sync.</p>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Product</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Queued</th>
+                    <th scope="col">Attempts</th>
+                    <th scope="col">Last Error</th>
+                  </tr>
+                </thead>
+                <tbody id="vault-queue-body"></tbody>
+              </table>
+            </div>
+            <div class="empty hidden" id="vault-queue-empty">
+              <div class="empty__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"></path></svg>
+              </div>
+              <p class="empty__title">Nothing queued</p>
+              <p class="empty__text">All catalogue changes are verified on the live server. Any failed live write will appear here with its error and retry controls.</p>
+            </div>
+          </div>
+
+          <div class="panel" id="vault-backup-panel">
+            <div class="panel__head">
+              <div>
+                <h2 class="panel__title">Immutable Backup Vault</h2>
+                <p class="panel__hint" id="vault-backup-hint">Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup.</p>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th scope="col">Snapshot</th>
+                    <th scope="col">Product</th>
+                    <th scope="col">Action</th>
+                    <th scope="col">Captured</th>
+                    <th scope="col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="vault-backup-body"></tbody>
+              </table>
+            </div>
+            <div class="empty hidden" id="vault-backup-empty">
+              <div class="empty__icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24"><path d="M12 3v11"></path><path d="M7.5 10 12 14.5 16.5 10"></path><path d="M4 20h16"></path></svg>
+              </div>
+              <p class="empty__title">No backup snapshots yet</p>
+              <p class="empty__text">Add, edit, remove or mark a product OUT OF STOCK from the storefront editor to capture its first immutable snapshot here.</p>
             </div>
           </div>
 
@@ -2336,6 +2435,16 @@
              server row. Local orders have none, so they fall back to a
              localStorage write. */
           _rowId: order._rowId || null,
+          /* Storefront local-first sync + Monthly Report bookkeeping. These
+             flags must survive normalisation so a pending local order stays
+             visible/marked until the live Sheet confirms it, and archived
+             entries remember whether their server push succeeded. */
+          _syncPending: order._syncPending === true,
+          _syncError: String(order._syncError || ""),
+          _syncedAt: String(order._syncedAt || ""),
+          completedAt: String(order.completedAt || ""),
+          _pendingPush: order._pendingPush === true,
+          _pushError: String(order._pushError || ""),
         };
       };
 
@@ -2372,6 +2481,9 @@
              server row. Code.gs resolves either this or order_id. */
           _rowId: rowValue(row, "id", "Row Id", "row_id"),
           completedAt: rowValue(row, "completed_at", "Completed At"),
+          _syncPending: rowValue(row, "_syncPending", "syncPending") === true,
+          _syncError: rowValue(row, "_syncError") || "",
+          _syncedAt: rowValue(row, "_syncedAt") || "",
         });
       };
 
@@ -2391,6 +2503,23 @@
       let lastLoadFailed = false;
       let ordersLoading = false;
       let hasLoadedOrders = !backendReady;
+
+      /* In backend mode the Sheet list is authoritative (oldest-first, row
+         order preserved). Local orders still waiting on their insertOrder
+         upload are merged in so a just-placed storefront order appears
+         immediately, while stale synced local copies never resurrect a row
+         that was deleted on the server. */
+      const mergeLocalPendingOrders = (serverOrders) => {
+        const base = Array.isArray(serverOrders) ? serverOrders.slice() : [];
+        const seen = new Set(base.map((order) => String(order.orderId).trim()));
+        const pending = readLocalOrders()
+          .filter((order) => order._syncPending === true && !seen.has(String(order.orderId).trim()))
+          .sort(
+            (a, b) =>
+              (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0)
+          );
+        return base.concat(pending);
+      };
 
       const readOrders = () => {
         if (backendReady) return backendOrders || [];
@@ -2734,13 +2863,14 @@
         return withSyncRetry(() => backend.fetchOrders())
           .then((rows) => {
             const list = Array.isArray(rows) ? rows.map(fromBackendRow).filter(Boolean) : [];
-            /* Newest first, matching the store's ORDER BY. renderOverview()
-               takes the last five, so reverse to keep newest-at-top. */
-            backendOrders = list.reverse();
+            /* Sheet row order is oldest-first; renderOverview()/renderOrders()
+               take the newest slice from the end. Never reverse here: the
+               optimistic rollback helper (restoreAt) relies on oldest-first. */
+            backendOrders = mergeLocalPendingOrders(list);
             lastLoadFailed = false;
             hasLoadedOrders = true;
             renderAll();
-            clearDashboardError();
+            clearDashboardError("orders");
             if (!silent) hideToast();
             return true;
           })
@@ -2752,14 +2882,16 @@
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return false;
             }
+            /* Keep last-known server rows plus any local pending uploads so
+               the board never goes blank during a transient failure, and keep
+               the banner visible (silent polls skip the toast, not the error). */
+            backendOrders = mergeLocalPendingOrders(backendOrders || []);
             const message =
               "Could not load orders: " +
               describeSyncError(error, "order database unreachable") +
               (backendOrders && backendOrders.length ? " Showing the last known list." : "");
-            if (!silent) {
-              showToast(message);
-              showDashboardError(message);
-            }
+            showDashboardError(message, "orders");
+            if (!silent) showToast(message);
             renderAll();
             return false;
           })
@@ -2817,7 +2949,7 @@
         const label = currencyLabel();
         
         /* Table headers */
-        const totalHeaders = document.querySelectorAll("#th-total-currency, #th-total-currency-orders, #th-total-currency-log");
+        const totalHeaders = document.querySelectorAll("#th-total-currency, #th-total-currency-orders, #th-total-currency-log, #th-total-currency-report-live");
         totalHeaders.forEach(th => th.textContent = `Total ${symbol}`);
         
         const monthlyRevenueHeader = document.getElementById("th-revenue-currency-monthly");
@@ -3045,8 +3177,12 @@
       const logMonthsMeta = $("#log-months-meta");
       const logLive = $("#log-live");
       const logLiveMeta = $("#log-live-meta");
+      const logLiveHint = $("#log-live-hint");
       const logMonthFilter = $("#log-month-filter");
       const logExport = $("#log-export");
+      const reportLiveBody = $("#report-live-body");
+      const reportLiveEmpty = $("#report-live-empty");
+      const reportLiveEmptyText = $("#report-live-empty-text");
 
       const toastEl = $("#admin-toast");
       const dashboardErrorEl = $("#dashboard-error");
@@ -3104,20 +3240,44 @@
         toastEl.textContent = "";
       };
 
-      const showDashboardError = (message) => {
+      /* Source-aware banner state: a successful order refresh clears only the
+         orders error, a Monthly Report refresh clears only the report error,
+         and a silent poll failure stays visible until its own source recovers.
+         Unrelated successes can therefore never hide an unresolved failure. */
+      const dashboardErrorSources = new Map();
+      const renderDashboardErrors = () => {
         if (!dashboardErrorEl || !dashboardErrorText) return;
-        dashboardErrorText.textContent = String(message || "Something went wrong. Please try again.");
+        if (!dashboardErrorSources.size) {
+          dashboardErrorEl.classList.add("hidden");
+          dashboardErrorText.textContent = "";
+          return;
+        }
+        dashboardErrorText.textContent = Array.from(dashboardErrorSources.values()).join("  ·  ");
         dashboardErrorEl.classList.remove("hidden");
       };
 
-      const clearDashboardError = () => {
+      const showDashboardError = (message, source) => {
         if (!dashboardErrorEl || !dashboardErrorText) return;
-        dashboardErrorEl.classList.add("hidden");
-        dashboardErrorText.textContent = "";
+        const key = String(source || "general");
+        dashboardErrorSources.set(
+          key,
+          String(message || "Something went wrong. Please try again.")
+        );
+        renderDashboardErrors();
+      };
+
+      const clearDashboardError = (source) => {
+        if (!dashboardErrorEl || !dashboardErrorText) return;
+        if (source === undefined || source === null || source === "") {
+          dashboardErrorSources.clear();
+        } else {
+          dashboardErrorSources.delete(String(source));
+        }
+        renderDashboardErrors();
       };
 
       if (dashboardErrorDismiss) {
-        dashboardErrorDismiss.addEventListener("click", clearDashboardError);
+        dashboardErrorDismiss.addEventListener("click", () => clearDashboardError());
       }
 
       let redirectingToLogin = false;
@@ -3127,7 +3287,7 @@
         clearStoredAdminSession();
         const text = message || "Admin session expired. Please sign in again.";
         showToast(text);
-        showDashboardError(text);
+        showDashboardError(text, "auth");
         window.setTimeout(() => window.location.replace("admin-login.html"), 900);
       };
 
@@ -3256,16 +3416,28 @@
 
         if (!backendReady) return Promise.resolve(true);
 
-        /* The log write is deliberately not a gate - an older database
-           without the completed_orders table must not block a legitimate
-           filing, and pushArchivedToBackend never rejects. It IS sequenced
-           ahead of the DELETE though, so the rollback below cannot overtake the
-           insert and leave a server entry for an order that is still live.
-           The DELETE retries once after 1s on lock/transient HTML errors. */
+        /* The archive push is sequenced ahead of the DELETE so a rollback
+           cannot overtake it and leave a server archive entry for an order
+           that is still live. When the archive push fails the entry stays
+           flagged _pendingPush locally and the DELETE still clears the live
+           row; loadArchivedOrders retries it on the next refresh. The DELETE
+           retries once after 1s on lock/transient HTML errors. */
+        let archivePushSucceeded = false;
         return filed.pushed
-          .then(() => withSyncRetry(() => backend.deleteOrder(target.orderId)))
+          .then((pushed) => {
+            archivePushSucceeded = pushed === true;
+            if (!archivePushSucceeded) {
+              const message =
+                "Order " + orderId + " is saved locally but its Monthly Report sync failed. It will retry on refresh.";
+              showDashboardError(message, "report-pending");
+            }
+            return withSyncRetry(() => backend.deleteOrder(target.orderId));
+          })
           .then(() => loadOrders({ silent: true }))
-          .then(() => true)
+          .then(() => {
+            if (archivePushSucceeded) clearDashboardError("report-pending");
+            return true;
+          })
           .catch((error) => {
             console.warn("[Orders] removal failed:", error && error.message);
             /* Put the order back where it was and drop the log entry that was
@@ -3274,8 +3446,12 @@
                not shuffle the board around the row it is restoring. */
             if (backendReady) backendOrders = restoreAt(backendOrders, target, index);
             removeArchivedOrder(orderId);
+            clearDashboardError("report-pending");
+            const message =
+              "Could not remove order " + orderId + ". Nothing was filed — please retry.";
+            showToast(message);
+            showDashboardError(message, "orders");
             renderAll();
-            showToast("Could not remove order " + orderId + ". Nothing was filed â€” please retry.");
             return false;
           });
       };
@@ -3337,9 +3513,17 @@
           })
           .catch((error) => {
             console.warn("[Orders] delete failed:", error && error.message);
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return false;
+            }
             backendOrders = restoreAt(backendOrders, target, index);
+            const message =
+              "Could not delete order " + orderId + ": " +
+              describeSyncError(error, "please retry.");
             renderAll();
-            showToast("Could not delete order " + orderId + ". Please retry.");
+            showToast(message);
+            showDashboardError(message, "orders");
             return false;
           });
       };
@@ -3359,7 +3543,7 @@
             const message =
               "Action failed: " + describeSyncError(error, "please retry.");
             showToast(message);
-            showDashboardError(message);
+            showDashboardError(message, "action");
           })
           .finally(() => {
             if (button.isConnected) button.disabled = false;
@@ -3390,7 +3574,8 @@
           () => addOrderToReport(orderId),
           (filed) => {
             if (filed) {
-              clearDashboardError();
+              clearDashboardError("orders");
+              clearDashboardError("action");
               showToast("Order " + orderId + " filed in the Monthly Report and counted as revenue.");
             }
           }
@@ -3407,7 +3592,10 @@
           button,
           () => deleteOrderForGood(orderId),
           (deleted) => {
-            if (deleted) clearDashboardError();
+            if (deleted) {
+              clearDashboardError("orders");
+              clearDashboardError("action");
+            }
           }
         );
       };
@@ -3466,6 +3654,10 @@
           })
           .catch((error) => {
             console.warn("[Monthly Report] log delete failed:", error && error.message);
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return false;
+            }
             /* Re-inserted then re-sorted rather than spliced back at index: the log
                is ordered newest-confirmation-first, and the sort puts the row
                back where it belongs without the months underneath it moving.
@@ -3476,7 +3668,11 @@
             sortArchivedOrders();
             writeStoredArchive();
             renderAll();
-            showToast("Could not delete order " + orderId + ". Please retry.");
+            const message =
+              "Could not delete order " + orderId + ": " +
+              describeSyncError(error, "please retry.");
+            showToast(message);
+            showDashboardError(message, "report");
             return false;
           });
       };
@@ -3505,7 +3701,10 @@
           button,
           () => deleteLoggedOrderForGood(orderId),
           (deleted) => {
-            if (deleted) clearDashboardError();
+            if (deleted) {
+              clearDashboardError("report");
+              clearDashboardError("action");
+            }
           }
         );
       };
@@ -3807,7 +4006,7 @@
           .then(() => syncOrderPaymentStatusToSheets(serverId, nextStatus))
           .then(() => {
             pendingPaymentOrders.delete(orderId);
-            clearDashboardError();
+            clearDashboardError("orders");
           })
           .catch((error) => {
             pendingPaymentOrders.delete(orderId);
@@ -3823,7 +4022,7 @@
               "Could not save the payment status: " +
               describeSyncError(error, "please retry.");
             showToast(message);
-            showDashboardError(message);
+            showDashboardError(message, "orders");
           });
       };
 
@@ -3854,7 +4053,7 @@
 
         const settle = () => {
           renderAll();
-          clearDashboardError();
+          clearDashboardError("orders");
           showToast("Status updated to " + nextStatus);
         };
 
@@ -3889,7 +4088,7 @@
               "Could not save the status change: " +
               describeSyncError(error, "please retry.");
             showToast(message);
-            showDashboardError(message);
+            showDashboardError(message, "orders");
           });
       });
 
@@ -4018,7 +4217,7 @@
           })
           .then(() => {
             pendingDeliveryOrders.delete(orderId);
-            clearDashboardError();
+            clearDashboardError("orders");
           })
           .catch((error) => {
             pendingDeliveryOrders.delete(orderId);
@@ -4034,19 +4233,20 @@
               "Could not save the delivery date: " +
               describeSyncError(error, "please retry.");
             showToast(message);
-            showDashboardError(message);
+            showDashboardError(message, "orders");
           });
       };
 
-      [recentOrdersBody, ordersBody].forEach((body) => {
+      [recentOrdersBody, ordersBody, reportLiveBody].forEach((body) => {
+        if (!body) return;
         body.addEventListener("click", handleDeliveryDateClick);
         body.addEventListener("change", handleDeliveryDateChange);
-        /* Both tables can file an order, so both listen. Only the Recent Orders
-           board renders the delete button, but the shared handler costs
-           nothing and means a row can never sit without a working action. */
+        /* All live tables can file or delete an order. Only the Recent Orders
+           board and Orders table render the editable delivery date/payment
+           pill, but the shared handlers cost nothing and mean no row can sit
+           without a working action. */
         body.addEventListener("click", handleReportClick);
         body.addEventListener("click", handleDeleteClick);
-        /* Payment pill is rendered in both live tables, so both toggle it. */
         body.addEventListener("click", handlePaymentStatusClick);
       });
 
@@ -5322,6 +5522,8 @@
         const order = normalizeOrder(entry);
         if (!order) return null;
         order.completedAt = String((entry && entry.completedAt) || "");
+        order._pendingPush = Boolean(entry && entry._pendingPush === true);
+        order._pushError = String((entry && entry._pushError) || "");
         return order;
       };
 
@@ -5334,6 +5536,7 @@
           address: rowValue(row, "Delivery Address", "Address", "address", "deliveryAddress"),
           payment: rowValue(row, "Payment", "payment"),
           paymentMethod: rowValue(row, "Payment Method", "payment_method"),
+          paymentStatus: rowValue(row, "Payment Status", "payment_status"),
           requestedDeliveryDate: rowValue(row, "Requested Delivery Date", "requested_delivery_date"),
           items: rowValue(row, "Items Purchased", "Items", "items"),
           totalAED: rowValue(row, "Total Amount", "Total", "total", "totalAmount", "total_aed"),
@@ -5343,6 +5546,7 @@
           status: "delivered",
           createdAt: rowValue(row, "order_date", "Date", "date", "createdAt", "created_at"),
           completedAt: rowValue(row, "completed_at", "Completed At"),
+          _pendingPush: false,
         });
 
       const readStoredArchive = () => {
@@ -5383,6 +5587,8 @@
           Object.assign({}, order, {
             status: "delivered",
             completedAt: new Date().toISOString(),
+            _pendingPush: backendReady,
+            _pushError: "",
           })
         );
         if (!record) return null;
@@ -5406,15 +5612,29 @@
         removeArchivedFromBackend(orderId);
       };
 
+      const markArchivedPushResult = (orderId, pending, message) => {
+        const entry = archivedOrders.find((item) => item.orderId === orderId);
+        if (!entry) return;
+        entry._pendingPush = Boolean(pending);
+        entry._pushError = pending ? String(message || "") : "";
+        writeStoredArchive();
+      };
+
       const pushArchivedToBackend = (record) => {
         if (!backendReady || !backend || typeof backend.archiveOrder !== "function") {
+          markArchivedPushResult(record.orderId, false, "");
           return Promise.resolve(false);
         }
-        return backend.archiveOrder(record).then(() => true).catch((error) => {
+        return backend.archiveOrder(record).then(() => {
+          markArchivedPushResult(record.orderId, false, "");
+          return true;
+        }).catch((error) => {
+          const message = describeSyncError(error, "server archive unavailable");
           console.warn(
-            "[Monthly Report] server archive unavailable (run the completed_orders migration):",
+            "[Monthly Report] server archive unavailable:",
             error && error.message
           );
+          markArchivedPushResult(record.orderId, true, message);
           return false;
         });
       };
@@ -5429,11 +5649,54 @@
         });
       };
 
+      /* Retry any confirmed orders that were filed while the server write
+         failed. They stay visible in the Monthly Report (flagged pending)
+         until the server confirms them; a success clears the flag. */
+      let archivedPushInFlight = false;
+      const retryPendingArchivedPushes = () => {
+        if (!backendReady || archivedPushInFlight) return Promise.resolve();
+        const pending = archivedOrders.filter((entry) => entry._pendingPush === true);
+        if (!pending.length) {
+          clearDashboardError("report-pending");
+          return Promise.resolve();
+        }
+        archivedPushInFlight = true;
+        return pending
+          .reduce(
+            (chain, entry) =>
+              chain.then(() => pushArchivedToBackend(entry)).then(() => undefined),
+            Promise.resolve()
+          )
+          .then(() => {
+            const stillPending = archivedOrders.filter((entry) => entry._pendingPush === true);
+            if (stillPending.length) {
+              const first = stillPending[0];
+              showDashboardError(
+                stillPending.length +
+                  " confirmed order(s) are saved locally but not yet synced to the live server" +
+                  (first && first._pushError ? ": " + first._pushError : "."),
+                "report-pending"
+              );
+            } else {
+              clearDashboardError("report-pending");
+            }
+            renderAll();
+          })
+          .finally(() => {
+            archivedPushInFlight = false;
+          });
+      };
+
       /* renderAll(), not just renderReport(): revenue and every chart are read from
          this log, so a log change - including one made in another tab or on
          another device - has to move the Overview tiles too. Silent background
-         polls pass { silent:true } to skip toasts; transient failures retry
-         once after 1s. */
+         polls pass { silent:true} to skip toasts but still surface a persistent
+         banner; transient failures retry once after 1s.
+
+         The server Archive tab is authoritative for synced rows: rows absent
+         from it are pruned on a successful read, while local entries still
+         marked _pendingPush are kept and retried so a failed filing is never
+         lost or silently turned into phantom revenue. */
       let archivedInFlight = false;
       const loadArchivedOrders = (options) => {
         const silent = Boolean(options && options.silent);
@@ -5449,19 +5712,66 @@
         archivedInFlight = true;
         return withSyncRetry(() => backend.fetchCompletedOrders())
           .then((rows) => {
-            const list = Array.isArray(rows) ? rows.map(fromCompletedRow).filter(Boolean) : [];
-            /* Union, not replace: the server copy is the shared one, but an
-               entry filed on this device moments ago may not be in it yet,
-               and dropping either half would lose a sale from the report. */
-            list.forEach((record) => {
-              if (!archivedOrders.some((entry) => entry.orderId === record.orderId)) {
-                archivedOrders = archivedOrders.concat([record]);
+            const serverList = Array.isArray(rows)
+              ? rows
+                  .map(fromCompletedRow)
+                  .filter(Boolean)
+                  .map((record) => {
+                    record._pendingPush = false;
+                    record._pushError = "";
+                    return record;
+                  })
+              : [];
+            const serverById = new Map(
+              serverList.map((record) => [String(record.orderId).trim(), record])
+            );
+            const localEntries = archivedOrders.slice();
+            const merged = [];
+            const seen = new Set();
+
+            /* Server rows are the shared truth. Where the local copy also
+               exists, keep its richer confirmation timestamp (the Sheet stores
+               Completed At, but older rows may only have it locally). */
+            serverList.forEach((record) => {
+              const id = String(record.orderId).trim();
+              if (seen.has(id)) return;
+              seen.add(id);
+              const local = localEntries.find(
+                (entry) => String(entry.orderId).trim() === id
+              );
+              const next = Object.assign({}, record, {
+                _pendingPush: false,
+                _pushError: "",
+              });
+              if (!next.completedAt && local && local.completedAt) {
+                next.completedAt = local.completedAt;
+              }
+              merged.push(next);
+            });
+
+            /* Retain only local entries that still need their server push;
+               prune everything else the server no longer knows about (stale
+               cache from a deleted/undone archive row). */
+            localEntries.forEach((entry) => {
+              const id = String(entry.orderId).trim();
+              if (seen.has(id)) return;
+              if (entry._pendingPush === true) {
+                seen.add(id);
+                merged.push(entry);
               }
             });
+
+            archivedOrders = merged;
             sortArchivedOrders();
             writeStoredArchive();
             renderAll();
-            clearDashboardError();
+            clearDashboardError("report");
+            if (archivedOrders.some((entry) => entry._pendingPush === true)) {
+              clearDashboardError("report-pending");
+              retryPendingArchivedPushes();
+            } else {
+              clearDashboardError("report-pending");
+            }
             return true;
           })
           .catch((error) => {
@@ -5473,13 +5783,12 @@
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return false;
             }
-            if (!silent) {
-              const message =
-                "Could not load the Monthly Report log: " +
-                describeSyncError(error, "please retry.");
-              showToast(message);
-              showDashboardError(message);
-            }
+            const message =
+              "Could not load the Monthly Report log: " +
+              describeSyncError(error, "please retry.") +
+              (archivedOrders.length ? " Showing the locally saved log." : "");
+            showDashboardError(message, "report");
+            if (!silent) showToast(message);
             renderAll();
             return false;
           })
@@ -5599,6 +5908,40 @@
         );
       };
 
+      /* A storefront order that has not been filed yet. Rendered in the Monthly
+         Report so newly placed orders are visible there too, while clearly
+         separated from confirmed revenue. _syncPending marks an order that is
+         saved locally but whose live server upload has not confirmed yet. */
+      const reportLiveRowHTML = (order) => {
+        const items = itemsSummary(order);
+        const delivered = isDelivered(order);
+        const syncPending = order._syncPending === true;
+        return (
+          '<td class="cell-order">' + escapeHTML(order.orderId) +
+            '<span class="cell-sub">Ordered ' + escapeHTML(formatDate(order.createdAt)) + "</span></td>" +
+          '<td class="cell-strong">' + escapeHTML(cellText(order.customerName)) +
+            '<span class="cell-sub">' + escapeHTML(cellText(order.phone, "No phone")) +
+            (order.email ? " Â· " + escapeHTML(order.email) : "") + "</span></td>" +
+          '<td class="cell-items"><ul>' +
+            visibleItems(items).map((item) =>
+              "<li>" + escapeHTML(item.title) + " &times;" + escapeHTML(item.quantity) + "</li>"
+            ).join("") +
+            "</ul></td>" +
+          '<td class="cell-total">' + formatAED(order.totalAED) + "</td>" +
+          "<td>" + loggedDeliveryCell(order) + "</td>" +
+          "<td>" + escapeHTML(formatDate(order.createdAt)) + "</td>" +
+          '<td><span class="badge' + (delivered ? " badge--delivered" : "") + '">' +
+            (delivered ? "Delivered" : "Pending") + "</span>" +
+            (syncPending
+              ? ' <span class="badge" title="' +
+                escapeHTML(order._syncError || "Saved locally; live server upload pending.") +
+                '">Sync pending</span>'
+              : "") +
+            "</td>" +
+          '<td class="cell-actions">' + reportButtonHTML(order) + deleteButtonHTML(order) + "</td>"
+        );
+      };
+
       const renderReport = () => {
         const { months, rows, scope } = logScopedOrders();
 
@@ -5649,7 +5992,39 @@
         });
 
         const revenue = revenueOf(rows);
-        const liveOrders = readOrders().length;
+
+        /* Live / unfiled storefront orders: every order still on the board
+           (including local orders waiting to sync), narrowed by the same
+           pinned analytics window as the confirmed log, newest first. These
+           rows are NOT part of confirmed revenue until Add to Monthly Report
+           files them. */
+        const allLive = readOrders();
+        const liveScoped = scope ? filterOrders(allLive, scope) : allLive.slice();
+        const liveRows = liveScoped.slice().sort((a, b) => {
+          const at = orderTime(a) ? orderTime(a).getTime() : 0;
+          const bt = orderTime(b) ? orderTime(b).getTime() : 0;
+          return bt - at;
+        });
+        const initialLoading = backendReady && !hasLoadedOrders;
+
+        reportLiveBody.innerHTML = "";
+        reportLiveEmpty.classList.toggle("hidden", liveRows.length > 0 || initialLoading);
+        liveRows.forEach((order) => {
+          const row = document.createElement("tr");
+          row.innerHTML = reportLiveRowHTML(order);
+          reportLiveBody.appendChild(row);
+        });
+
+        const scopeTextDetail = scope
+          ? periodClause(scope.meta)
+          : "in the live storefront stream";
+        const liveScopeText = scope
+          ? "Live / unfiled storefront orders " + scopeTextDetail + " — not counted as confirmed revenue."
+          : "Storefront orders not yet added to the Monthly Report — not counted as confirmed revenue.";
+        if (logLiveHint) logLiveHint.textContent = liveScopeText;
+        reportLiveEmptyText.innerHTML = scope
+          ? "No live storefront orders were placed <strong>" + escapeHTML(periodPhrase(scope.meta)) + "</strong>.<br />Widen the month or clear the date on the Analytics tab to see the rest of the live orders."
+          : "New storefront orders appear here as soon as they are placed. Add one to the Monthly Report to count it as confirmed revenue.";
 
         logCount.textContent = String(rows.length);
         logCountMeta.textContent = rows.length
@@ -5663,10 +6038,14 @@
         logMonthsMeta.textContent = months.length === 1
           ? "Confirmation month on record"
           : "Confirmation months on record";
-        logLive.textContent = String(liveOrders);
-        logLiveMeta.textContent = liveOrders
-          ? "Still awaiting confirmation"
-          : "Dashboard is clear";
+        logLive.textContent = initialLoading ? "…" : String(liveRows.length);
+        logLiveMeta.textContent = initialLoading
+          ? "Loading live orders..."
+          : liveRows.length
+            ? "Not yet confirmed" + (scope ? " " + periodClause(scope.meta) : "")
+            : scope
+              ? "None " + periodClause(scope.meta)
+              : "Dashboard is clear";
 
         /* Names whichever filter is actually doing the narrowing, so the count above
            the table can never read "all months" while the table shows one day. */
@@ -6086,6 +6465,12 @@ const exportCSV = () => {
         const adminNew = safe(() => catalogueApi.adminNewProducts());
         const bin = safe(() => catalogueApi.recycleBin());
         const live = safe(() => storeApi.read());
+        const backups = safe(() => catalogueApi.backupVault ? catalogueApi.backupVault() : []);
+        const pendingQueue = safe(() => catalogueApi.pendingSync ? catalogueApi.pendingSync() : []);
+        const syncStatus = safe(
+          () => catalogueApi.syncStatus ? catalogueApi.syncStatus() : null,
+          { state: "idle", message: "", pending: pendingQueue.length }
+        );
 
         const setCount = (id, value) => {
           const el = $(id);
@@ -6103,6 +6488,138 @@ const exportCSV = () => {
                 verified.map((p) => p.dateAdded).filter(Boolean).sort()[0] || null
               )})`
             : "Verified in lurei_verified_products — products lock in on the first recovery sweep";
+        }
+
+        const productTitleById = (id) => {
+          const key = String(id === null || id === undefined ? "" : id).trim();
+          if (!key) return "";
+          const found = live.find((product) => String(product.id) === key);
+          return found && found.title ? String(found.title) : "";
+        };
+
+        /* --- Backup vault table (append-only, newest first) --- */
+        const backupBody = $("#vault-backup-body");
+        const backupEmpty = $("#vault-backup-empty");
+        if (backupBody && backupEmpty) {
+          backupBody.replaceChildren();
+          backupEmpty.classList.toggle("hidden", backups.length > 0);
+          const backupHint = $("#vault-backup-hint");
+          if (backupHint) {
+            backupHint.textContent = backups.length
+              ? `${backups.length} immutable snapshot(s) in lurei_backup_vault — never auto-deleted by sync, reset or cleanup.`
+              : "Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup.";
+          }
+
+          backups.forEach((snapshot) => {
+            const tr = document.createElement("tr");
+            const product = snapshot.product || {};
+            const title = String(snapshot.productTitle || product.title || "Untitled piece");
+
+            const tdSnapshot = document.createElement("td");
+            tdSnapshot.textContent = snapshot.snapshotId || "—";
+            const tdTitle = document.createElement("td");
+            tdTitle.textContent = title;
+            const tdAction = document.createElement("td");
+            tdAction.textContent = String(snapshot.action || "snapshot");
+            const tdCaptured = document.createElement("td");
+            tdCaptured.textContent = fmtStamp(snapshot.timestamp);
+
+            const tdActions = document.createElement("td");
+            const restoreBtn = document.createElement("button");
+            restoreBtn.className = "nav-link";
+            restoreBtn.type = "button";
+            restoreBtn.style.width = "auto";
+            restoreBtn.textContent = "Restore";
+            restoreBtn.addEventListener("click", () => {
+              if (restoreBtn.disabled) return;
+              if (!window.confirm(
+                `Restore snapshot "${snapshot.snapshotId}" of "${title}" to the live catalogue and push it to the live server?\n\nA fresh backup snapshot is captured first; the restored product is verified on the server before success is reported.`
+              )) return;
+              restoreBtn.disabled = true;
+              Promise.resolve()
+                .then(() => catalogueApi.restoreFromBackup(snapshot.snapshotId))
+                .then(async (result) => {
+                  if (!result || result.ok !== true || result.synced !== true) {
+                    const reason = (result && result.error) || "Live server verification failed; queued for retry.";
+                    const message = `Snapshot "${snapshot.snapshotId}" restored locally but is NOT verified on the live server: ${reason}`;
+                    showDashboardError(message, "vault");
+                    showToast(message);
+                    return;
+                  }
+                  if (result.product && result.product.id !== undefined && typeof catalogueApi.verifyLiveProduct === "function") {
+                    const liveProduct = await catalogueApi.verifyLiveProduct(result.product.id);
+                    if (!liveProduct) {
+                      const message = `Live server verification returned no product for restored snapshot "${snapshot.snapshotId}".`;
+                      showDashboardError(message, "vault");
+                      showToast(message);
+                      return;
+                    }
+                  }
+                  clearDashboardError("vault");
+                  showToast(`"${title}" restored and verified on the live server.`);
+                })
+                .catch((error) => {
+                  const message = "Restore failed: " + (error && error.message ? error.message : String(error));
+                  showDashboardError(message, "vault");
+                  showToast(message);
+                })
+                .finally(() => {
+                  if (restoreBtn.isConnected) restoreBtn.disabled = false;
+                  renderStorageVault();
+                });
+            });
+
+            tdActions.appendChild(restoreBtn);
+            tr.append(tdSnapshot, tdTitle, tdAction, tdCaptured, tdActions);
+            backupBody.appendChild(tr);
+          });
+        }
+
+        /* --- Live sync status + pending queue --- */
+        const syncStatusNode = $("#vault-sync-status");
+        const queueBody = $("#vault-queue-body");
+        const queueEmpty = $("#vault-queue-empty");
+        const retryBtn = $("#vault-sync-retry");
+        if (syncStatusNode) {
+          const state = String((syncStatus && syncStatus.state) || "idle");
+          const statusMessage = String((syncStatus && syncStatus.message) || "");
+          const pendingCount = pendingQueue.length;
+          const label = state === "error"
+            ? "Live sync error"
+            : state === "syncing"
+              ? "Syncing"
+              : state === "pending"
+                ? "Pending"
+                : state === "synced"
+                  ? "Synced"
+                  : "Idle";
+          syncStatusNode.textContent = `${label} · ${pendingCount} queued` +
+            (statusMessage ? " — " + statusMessage : pendingCount ? "" : " — no pending live sync.");
+        }
+        if (retryBtn) {
+          retryBtn.disabled = !pendingQueue.length;
+        }
+        if (queueBody && queueEmpty) {
+          queueBody.replaceChildren();
+          queueEmpty.classList.toggle("hidden", pendingQueue.length > 0);
+          pendingQueue.forEach((entry) => {
+            const tr = document.createElement("tr");
+            const tdProduct = document.createElement("td");
+            const title = productTitleById(entry.productId) ||
+              (entry.snapshotId && backups.find((item) => item.snapshotId === entry.snapshotId) || {}).productTitle ||
+              "";
+            tdProduct.textContent = (title ? `"${title}" ` : "") + "Product #" + (entry.productId || "—");
+            const tdAction = document.createElement("td");
+            tdAction.textContent = String(entry.action || "update");
+            const tdQueued = document.createElement("td");
+            tdQueued.textContent = fmtStamp(entry.createdAt);
+            const tdAttempts = document.createElement("td");
+            tdAttempts.textContent = String(Number(entry.attempts) || 0);
+            const tdError = document.createElement("td");
+            tdError.textContent = String(entry.lastError || "—");
+            tr.append(tdProduct, tdAction, tdQueued, tdAttempts, tdError);
+            queueBody.appendChild(tr);
+          });
         }
 
         /* --- Recycle bin table --- */
@@ -6132,18 +6649,42 @@ const exportCSV = () => {
             restoreBtn.style.width = "auto";
             restoreBtn.textContent = "Restore";
             restoreBtn.addEventListener("click", () => {
-              try {
-                /* In-flight guard: a queued second click can never double-
-                   restore (the second pass would be a harmless no-op, but
-                   the button is killed anyway for a deterministic UI). */
-                restoreBtn.disabled = true;
-                catalogueApi.restoreFromBin(entry.id);
-                showToast(`"${record.title}" restored to the live catalogue.`);
-              } catch (error) {
-                restoreBtn.disabled = false;
-                showToast("Restore failed: " + (error && error.message));
-              }
-              renderStorageVault();
+              if (restoreBtn.disabled) return;
+              /* In-flight guard: a queued second click can never double-
+                 restore (the second pass would be a harmless no-op, but
+                 the button is killed anyway for a deterministic UI). */
+              restoreBtn.disabled = true;
+              Promise.resolve()
+                .then(() => catalogueApi.restoreFromBin(entry.id))
+                .then(async (result) => {
+                  if (!result || result.ok !== true || result.synced !== true) {
+                    const reason = (result && result.error) || "Live server verification failed; queued for retry.";
+                    const message = `"${record.title || "Product"}" restored locally but is NOT verified on the live server: ${reason}`;
+                    showDashboardError(message, "vault");
+                    showToast(message);
+                    return;
+                  }
+                  if (typeof catalogueApi.verifyLiveProduct === "function") {
+                    const liveProduct = await catalogueApi.verifyLiveProduct(entry.id);
+                    if (!liveProduct) {
+                      const message = `Live server verification returned no product for restored "${record.title || entry.id}".`;
+                      showDashboardError(message, "vault");
+                      showToast(message);
+                      return;
+                    }
+                  }
+                  clearDashboardError("vault");
+                  showToast(`"${record.title || "Product"}" restored and verified on the live server.`);
+                })
+                .catch((error) => {
+                  const message = "Restore failed: " + (error && error.message ? error.message : String(error));
+                  showDashboardError(message, "vault");
+                  showToast(message);
+                })
+                .finally(() => {
+                  if (restoreBtn.isConnected) restoreBtn.disabled = false;
+                  renderStorageVault();
+                });
             });
 
             const purgeBtn = document.createElement("button");
@@ -6152,21 +6693,36 @@ const exportCSV = () => {
             purgeBtn.style.width = "auto";
             purgeBtn.textContent = "Delete Permanently";
             purgeBtn.addEventListener("click", () => {
+              if (purgeBtn.disabled) return;
               if (!window.confirm(
-                `Permanently delete "${record.title}" from lurei_recycle_bin?\n\nThis is the only destructive step — the record cannot come back afterwards.`
+                `Permanently delete "${record.title || "this product"}" from lurei_recycle_bin?\n\nThis is the only destructive step — the record cannot come back afterwards. A final immutable snapshot stays in lurei_backup_vault.`
               )) return;
-              try {
-                /* In-flight guard: a queued second click can never re-run
-                   the wipe (the purge is idempotent, but the button is
-                   killed anyway so exactly one delete request ever fires). */
-                purgeBtn.disabled = true;
-                catalogueApi.purgeFromBin(entry.id);
-                showToast(`"${record.title}" permanently deleted.`);
-              } catch (error) {
-                purgeBtn.disabled = false;
-                showToast("Delete failed: " + (error && error.message));
-              }
-              renderStorageVault();
+              /* In-flight guard: a queued second click can never re-run
+                 the wipe (the purge is idempotent, but the button is
+                 killed anyway so exactly one delete request ever fires). */
+              purgeBtn.disabled = true;
+              Promise.resolve()
+                .then(() => catalogueApi.purgeFromBin(entry.id))
+                .then((result) => {
+                  if (!result || result.ok !== true || result.synced !== true) {
+                    const reason = (result && result.error) || "Live server delete failed; queued for retry.";
+                    const message = `"${record.title || "Product"}" deleted locally but is NOT yet removed from the live server: ${reason}`;
+                    showDashboardError(message, "vault");
+                    showToast(message);
+                    return;
+                  }
+                  clearDashboardError("vault");
+                  showToast(`"${record.title || "Product"}" permanently deleted and verified removed from the live server.`);
+                })
+                .catch((error) => {
+                  const message = "Delete failed: " + (error && error.message ? error.message : String(error));
+                  showDashboardError(message, "vault");
+                  showToast(message);
+                })
+                .finally(() => {
+                  if (purgeBtn.isConnected) purgeBtn.disabled = false;
+                  renderStorageVault();
+                });
             });
 
             tdActions.append(restoreBtn, document.createTextNode(" "), purgeBtn);
@@ -6211,23 +6767,89 @@ const exportCSV = () => {
       const emptyBinBtn = $("#bin-empty");
       if (emptyBinBtn) {
         emptyBinBtn.addEventListener("click", () => {
-          try {
-            const bin = (window.LureiCatalogue && window.LureiCatalogue.recycleBin) ?
-              window.LureiCatalogue.recycleBin() : [];
-            if (!bin.length) {
-              showToast("The recycle bin is already empty.");
-              return;
-            }
-            if (!window.confirm(
-              `Permanently erase all ${bin.length} record(s) in lurei_recycle_bin?\n\nThey cannot be recovered afterwards.`
-            )) return;
-            if (!window.confirm("Final confirmation: erase the recycle bin contents permanently?")) return;
-            window.LureiCatalogue.emptyRecycleBin();
-            showToast("Recycle bin permanently emptied.");
-          } catch (error) {
-            showToast("Could not empty the bin: " + (error && error.message));
+          if (emptyBinBtn.disabled) return;
+          const api = window.LureiCatalogue;
+          if (!api || typeof api.emptyRecycleBin !== "function") {
+            showToast("Recycle bin actions are unavailable in this session.");
+            return;
           }
-          renderStorageVault();
+          let bin = [];
+          try {
+            bin = api.recycleBin ? api.recycleBin() : [];
+          } catch (error) {
+            const message = "Could not read the recycle bin: " + (error && error.message ? error.message : String(error));
+            showDashboardError(message, "vault");
+            showToast(message);
+            return;
+          }
+          if (!bin.length) {
+            showToast("The recycle bin is already empty.");
+            return;
+          }
+          if (!window.confirm(
+            `Permanently erase all ${bin.length} record(s) in lurei_recycle_bin?\n\nThey cannot be recovered afterwards; a final snapshot of each stays in lurei_backup_vault.`
+          )) return;
+          if (!window.confirm("Final confirmation: erase the recycle bin contents permanently?")) return;
+          emptyBinBtn.disabled = true;
+          Promise.resolve()
+            .then(() => api.emptyRecycleBin())
+            .then((result) => {
+              const failed = result && Array.isArray(result.failed) ? result.failed.length : 0;
+              if (!result || result.ok !== true || failed > 0) {
+                const message = `Recycle bin purge incomplete: ${failed || "some"} item(s) could not be backed up or verified removed from the live server; check the sync queue and retry.`;
+                showDashboardError(message, "vault");
+                showToast(message);
+                return;
+              }
+              clearDashboardError("vault");
+              showToast("Recycle bin permanently emptied and live deletes verified.");
+            })
+            .catch((error) => {
+              const message = "Could not empty the bin: " + (error && error.message ? error.message : String(error));
+              showDashboardError(message, "vault");
+              showToast(message);
+            })
+            .finally(() => {
+              emptyBinBtn.disabled = false;
+              renderStorageVault();
+            });
+        });
+      }
+
+      /* Retry the queued live catalogue changes; each retry records its
+         immutable snapshot and re-verifies persistence on the live server. */
+      const vaultSyncRetryBtn = $("#vault-sync-retry");
+      if (vaultSyncRetryBtn) {
+        vaultSyncRetryBtn.addEventListener("click", () => {
+          if (vaultSyncRetryBtn.disabled) return;
+          const api = window.LureiCatalogue;
+          if (!api || typeof api.syncNow !== "function") {
+            showToast("Live sync is unavailable in this session.");
+            return;
+          }
+          vaultSyncRetryBtn.disabled = true;
+          Promise.resolve()
+            .then(() => api.syncNow())
+            .then((result) => {
+              if (!result || result.ok !== true || Number(result.pending) > 0) {
+                const message = "Live sync retry failed: " +
+                  ((result && result.error) || "pending changes remain queued. Check the error column below.");
+                showDashboardError(message, "vault");
+                showToast(message);
+                return;
+              }
+              clearDashboardError("vault");
+              showToast("Live sync complete — all queued changes verified on the live server.");
+            })
+            .catch((error) => {
+              const message = "Live sync retry failed: " + (error && error.message ? error.message : String(error));
+              showDashboardError(message, "vault");
+              showToast(message);
+            })
+            .finally(() => {
+              if (vaultSyncRetryBtn.isConnected) vaultSyncRetryBtn.disabled = false;
+              renderStorageVault();
+            });
         });
       }
 
@@ -6243,9 +6865,12 @@ const exportCSV = () => {
           }
           try {
             api.exportCatalogueBackup();
+            clearDashboardError("vault");
             showToast("Backup downloaded — store it outside the browser.");
           } catch (error) {
-            showToast("Backup failed: " + (error && error.message));
+            const message = "Backup failed: " + (error && error.message ? error.message : String(error));
+            showDashboardError(message, "vault");
+            showToast(message);
           }
         });
       }
@@ -6392,7 +7017,7 @@ const exportCSV = () => {
               "Could not refresh the Monthly Report log: " +
               describeSyncError(error, "please retry.");
             showToast(message);
-            showDashboardError(message);
+            showDashboardError(message, "report");
           })
           .finally(() => {
             button.disabled = false;
@@ -6451,7 +7076,7 @@ const exportCSV = () => {
               "Could not refresh orders: " +
               describeSyncError(error, "please retry.");
             showToast(message);
-            showDashboardError(message);
+            showDashboardError(message, "orders");
           })
           .finally(() => {
             button.disabled = false;
@@ -6476,17 +7101,57 @@ const exportCSV = () => {
         window.location.replace("index.html");
       });
 
+      const refreshStorageVaultIfVisible = () => {
+        const panel = $('[data-panel="storagevault"]');
+        if (panel && !panel.classList.contains("hidden")) renderStorageVault();
+      };
+
+      /* Live sync status from the shared catalogue store: surface failures
+         persistently (silent polls never hide them) and keep the Storage Vault
+         panel current when it is open. */
+      window.addEventListener("lurei-sync-status", (event) => {
+        const status = event && event.detail ? event.detail : null;
+        if (status && status.state === "error") {
+          const message = "Catalogue live sync failed: " +
+            String(status.message || "change is backed up and queued; retry from Storage Vault.");
+          showDashboardError(message, "vault");
+        } else if (status && status.state === "synced") {
+          clearDashboardError("vault");
+        }
+        refreshStorageVaultIfVisible();
+      });
+
+      /* The storefront dispatches this when a local order is written or its
+         upload state changes. Re-read orders silently so Overview, Orders and
+         the Monthly Report live table reflect the new row immediately. */
+      window.addEventListener("lurei-orders-updated", () => {
+        loadOrders({ silent: true });
+      });
+
+      window.addEventListener("lurei-catalogue-live-updated", () => {
+        refreshStorageVaultIfVisible();
+      });
+
       /* Keep the dashboard in sync when the storefront records a new order. */
       window.addEventListener("storage", (event) => {
-        if (event.key === ORDERS_STORAGE_KEY) loadOrders();
+        if (event.key === ORDERS_STORAGE_KEY) loadOrders({ silent: true });
         /* Another tab filing an order writes the log too, and revenue is read
            from the log now, so the figures must follow it without a reload. */
-        if (event.key === LOG_STORAGE_KEY) loadArchivedOrders();
+        if (event.key === LOG_STORAGE_KEY) loadArchivedOrders({ silent: true });
         /* Currency changed in another tab */
         if (event.key === CURRENCY_STORAGE_KEY) {
           refreshCurrency();
           updateCurrencyUI();
           renderAll();
+        }
+        /* Backup vault / sync queue / status changed in another tab. */
+        const api = window.LureiCatalogue || null;
+        if (api && (
+          event.key === api.backupVaultKey ||
+          event.key === api.syncQueueKey ||
+          event.key === api.syncStatusKey
+        )) {
+          refreshStorageVaultIfVisible();
         }
       });
 
@@ -6542,13 +7207,15 @@ const exportCSV = () => {
         console.warn("[Monthly Report] initial load failed:", error && error.message);
         showDashboardError(
           "Could not load the Monthly Report: " +
-            describeSyncError(error, "please retry.")
+            describeSyncError(error, "please retry."),
+          "report"
         );
       });
       loadOrders().catch((error) => {
         console.warn("[Orders] initial load failed:", error && error.message);
         showDashboardError(
-          "Could not load orders: " + describeSyncError(error, "please retry.")
+          "Could not load orders: " + describeSyncError(error, "please retry."),
+          "orders"
         );
       });
     })();
