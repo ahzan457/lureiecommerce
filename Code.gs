@@ -9,14 +9,16 @@
  *
  * LOCK DOWN (required)
  *   Project Settings > Script Properties, add:
- *     ADMIN_API_KEY      — server runtime admin token, required by every
- *                          admin read/write/delete/sync action and returned
- *                          by a successful signIn.
+ *     ADMIN_API_KEY      — server signing secret, required by every admin
+ *                          read/write/delete/sync action. A successful signIn
+ *                          issues a short-lived HMAC token signed with it.
  *     ADMIN_EMAIL        — operator login for the signIn action.
  *     ADMIN_PASSWORD     — operator password for the signIn action.
+ *     ADMIN_SESSION_TTL_SECONDS — optional token lifetime (default 7200,
+ *                          clamped to 300..86400).
  *   Fail-closed: until the key and credentials are configured, every admin
- *   endpoint and signIn refuses. Public by design: GET ?action=products and
- *   POST insertOrder only.
+ *   endpoint and signIn refuses. Public by design: action=products and
+ *   insertOrder only (accepted by both doGet and doPost).
  *
  * SCHEMA
  *   The Orders sheet uses its literal Title Case headers
@@ -31,12 +33,14 @@
  *   0..1000000. Invalid/junk/apparel/extreme rows are never returned or
  *   written.
  *
- * ACTIONS
- *   GET  ?action=products       -> { products: [...] } (public, allowlisted)
- *   GET  (default) / ?action=orders / ?action=health -> apiKey required
- *   POST { action: "insertOrder", order }     -> public; flat fields also accepted
- *   POST { action: "signIn", email, password }-> { ok, session: { role, email, token } }
- *   POST admin actions (apiKey required in body/query):
+ * ACTIONS (identical dispatcher for doGet and doPost)
+ *   action=products       -> { products: [...] } (public, allowlisted)
+ *   action=insertOrder    -> public; POST JSON { order } or flat fields
+ *   action=signIn         -> { ok:true, session:{ role, email, token,
+ *                            expiresAt } } or bad credentials
+ *                            { ok:false, error:"Invalid Admin Email or Password" }
+ *   action=orders / health / default GET -> apiKey (runtime token) required
+ *   Admin mutations (apiKey required in body/query):
  *        updateOrderStatus { orderId, status }
  *        updateOrderPaymentStatus { orderId, paymentStatus }
  *        updateDeliveryDate { orderId, date } -> { ok, orderId, date }
@@ -146,21 +150,9 @@ var VERIFIED_PRODUCT_ALIASES_ = [
 function doGet(e) {
   try {
     var params = (e && e.parameter) || {};
-    var action = params.action;
-    /* Only the product catalogue is public on GET. Orders (and the health
-       counts derived from them) require the runtime admin token. */
-    if (action === "products") return out_({ products: readProducts_() });
-    if (!isAdmin_(params.apiKey)) return out_({ error: "Unauthorized" });
-    if (action === "health") {
-      return out_({
-        ok: true,
-        configured: true,
-        orders: countRows_(ordersSheet_()),
-        products: countRows_(productsSheet_()),
-      });
-    }
-    /* Explicit "orders" / default: bare JSON array of header-keyed rows. */
-    return out_(readOrderRows_());
+    var payload = payloadFromParams_(params);
+    var action = payload.action ? String(payload.action) : "orders";
+    return handleAction_(action, payload, "GET");
   } catch (err) {
     return out_({ error: String((err && err.message) || err) });
   }
@@ -181,107 +173,153 @@ function doPost(e) {
     for (var k in params) {
       if (payload[k] === undefined) payload[k] = params[k];
     }
-    var action = payload.action;
-    try {
-      /* Public: shoppers place orders. Missing action also inserts, preserving
-         the original always-insert behaviour for bare payloads. */
-      if (action === "insertOrder" || !action) {
-        var record = insertOrder_(payload.order || payload);
-        return out_({ ok: true, result: "success", order: record });
+    var action = payload.action ? String(payload.action) : "insertOrder";
+    return handleAction_(action, payload, "POST");
+  } catch (err) {
+    return out_({ error: String((err && err.message) || err) });
+  }
+}
+
+/* GET query strings carry strings only. JSON-valued fields (order/product)
+   may be sent either as a JSON string or as flat query keys. */
+function payloadFromParams_(params) {
+  var payload = {};
+  for (var k in params) payload[k] = params[k];
+  ["order", "product"].forEach(function (key) {
+    if (typeof payload[key] === "string") {
+      var raw = String(payload[key]).trim();
+      if (raw && (raw.charAt(0) === "{" || raw.charAt(0) === "[")) {
+        try {
+          payload[key] = JSON.parse(raw);
+        } catch (err) {}
       }
-      if (action === "signIn") {
+    }
+  });
+  return payload;
+}
+
+/* Shared action dispatcher for both doGet and doPost. Public by design:
+   products and insertOrder. Admin-only (runtime token required): orders,
+   health and every admin mutation. signIn validates credentials server-side. */
+function handleAction_(action, payload, method) {
+  try {
+    if (!action) action = method === "POST" ? "insertOrder" : "orders";
+    if (action === "products") {
+      return out_({ products: readProducts_() });
+    }
+    if (action === "signIn") {
+      try {
         return out_({ ok: true, session: signIn_(payload.email, payload.password) });
+      } catch (err) {
+        var signInMessage = String((err && err.message) || err);
+        if (/invalid admin credentials/i.test(signInMessage)) {
+          return out_({ ok: false, error: "Invalid Admin Email or Password" });
+        }
+        return out_({ ok: false, error: signInMessage });
       }
-      if (!isAdmin_(payload.apiKey)) return out_({ error: "Unauthorized" });
-      switch (action) {
-        case "addProduct":
-          return out_({ ok: true, product: addProduct_(payload.product || payload) });
-        case "deleteProduct": {
-          /* Recycle-bin Permanent Delete: removes the row from the "Products"
-             tab by Product ID. Accepts every id spelling the clients send
-             (id / productId / product_id / nested inside product) so a valid
-             delete is never refused for a key-name mismatch. */
-          var rawProduct = payload.product && typeof payload.product === "object" ? payload.product : null;
-          var deleteProductId =
-            payload.id !== undefined && payload.id !== null && payload.id !== ""
-              ? payload.id
-              : payload.productId !== undefined && payload.productId !== null && payload.productId !== ""
-                ? payload.productId
-                : payload.product_id !== undefined && payload.product_id !== null && payload.product_id !== ""
-                  ? payload.product_id
-                  : payload["Product ID"] !== undefined && payload["Product ID"] !== null && payload["Product ID"] !== ""
-                    ? payload["Product ID"]
-                    : rawProduct
-                      ? rawProduct.id || rawProduct.productId || rawProduct.product_id || rawProduct["Product ID"] || ""
-                      : "";
-          var deletedProductId = deleteProduct_(deleteProductId);
-          return out_({
-            status: "success",
-            deletedId: deletedProductId,
-            ok: true,
-            deleted: deletedProductId,
-            message: "Product deleted successfully",
-          });
-        }
-        case "updateProduct":
-          return out_({ ok: true, product: updateProduct_(payload.product || payload) });
-        case "updateStock": {
-          var stocked = updateStock_(payload.id, payload.stock);
-          return out_({ ok: true, id: stocked.id, stock: stocked.stock });
-        }
-        case "updateOrderStatus":
-          return out_({ ok: true, order: updateOrderStatus_(payload.orderId, payload.status) });
-        case "updateOrderPaymentStatus":
-          /* Payment status is independent of fulfilment status, so it gets its
-             own column/action. Accepts paymentStatus (canonical) or status so
-             either spelling the client sends persists. */
-          return out_({
-            ok: true,
-            order: updateOrderPaymentStatus_(
-              payload.orderId,
-              payload.paymentStatus !== undefined ? payload.paymentStatus : payload.status
-            ),
-          });
-        case "updateDeliveryDate":
-          return out_({
-            ok: true,
-            order: updateDeliveryDate_(payload.orderId, payload.date !== undefined ? payload.date : payload.deliveryDate),
-          });
-        case "deleteOrder": {
-          /* Accepts every id spelling the clients send (orderId / order_id /
-             id / "Order ID", or nested inside order) so a valid delete is
-             never refused for a key-name mismatch. */
-          var rawOrder = payload.order && typeof payload.order === "object" ? payload.order : null;
-          var deleteId =
-            payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
-              ? payload.orderId
-              : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
-                ? payload.order_id
-                : payload.id !== undefined && payload.id !== null && payload.id !== ""
-                  ? payload.id
-                  : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
-                    ? payload["Order ID"]
-                    : rawOrder
-                      ? rawOrder.orderId || rawOrder.order_id || rawOrder.id || rawOrder["Order ID"] || ""
-                      : "";
-          var deletedId = deleteOrder_(deleteId);
-          return out_({
-            status: "success",
-            deletedId: deletedId,
-            ok: true,
-            deleted: deletedId,
-            message: "Order deleted successfully",
-          });
-        }
-        case "archiveOrder":
-          return out_({ ok: true, order: archiveOrder_(payload.order || payload) });
-        default:
-          /* Unknown actions error instead of silently inserting — a mistyped
-             action must never create a junk row. */
-          return out_({ error: "Unknown action: " + action });
+    }
+    if (action === "insertOrder") {
+      var record = insertOrder_(payload.order || payload);
+      return out_({ ok: true, result: "success", order: record });
+    }
+    if (!isAdmin_(payload.apiKey)) return out_({ error: "Unauthorized" });
+    if (action === "health") {
+      return out_({
+        ok: true,
+        configured: true,
+        orders: countRows_(ordersSheet_()),
+        products: countRows_(productsSheet_()),
+      });
+    }
+    if (action === "orders") {
+      return out_(readOrderRows_());
+    }
+    switch (action) {
+      case "addProduct":
+        return out_({ ok: true, product: addProduct_(payload.product || payload) });
+      case "deleteProduct": {
+        /* Recycle-bin Permanent Delete: removes the row from the "Products"
+           tab by Product ID. Accepts every id spelling the clients send
+           (id / productId / product_id / nested inside product) so a valid
+           delete is never refused for a key-name mismatch. */
+        var rawProduct = payload.product && typeof payload.product === "object" ? payload.product : null;
+        var deleteProductId =
+          payload.id !== undefined && payload.id !== null && payload.id !== ""
+            ? payload.id
+            : payload.productId !== undefined && payload.productId !== null && payload.productId !== ""
+              ? payload.productId
+              : payload.product_id !== undefined && payload.product_id !== null && payload.product_id !== ""
+                ? payload.product_id
+                : payload["Product ID"] !== undefined && payload["Product ID"] !== null && payload["Product ID"] !== ""
+                  ? payload["Product ID"]
+                  : rawProduct
+                    ? rawProduct.id || rawProduct.productId || rawProduct.product_id || rawProduct["Product ID"] || ""
+                    : "";
+        var deletedProductId = deleteProduct_(deleteProductId);
+        return out_({
+          status: "success",
+          deletedId: deletedProductId,
+          ok: true,
+          deleted: deletedProductId,
+          message: "Product deleted successfully",
+        });
       }
-    } catch (err) {
-      return out_({ error: String((err && err.message) || err) });
+      case "updateProduct":
+        return out_({ ok: true, product: updateProduct_(payload.product || payload) });
+      case "updateStock": {
+        var stocked = updateStock_(payload.id, payload.stock);
+        return out_({ ok: true, id: stocked.id, stock: stocked.stock });
+      }
+      case "updateOrderStatus":
+        return out_({ ok: true, order: updateOrderStatus_(payload.orderId, payload.status) });
+      case "updateOrderPaymentStatus":
+        /* Payment status is independent of fulfilment status, so it gets its
+           own column/action. Accepts paymentStatus (canonical) or status so
+           either spelling the client sends persists. */
+        return out_({
+          ok: true,
+          order: updateOrderPaymentStatus_(
+            payload.orderId,
+            payload.paymentStatus !== undefined ? payload.paymentStatus : payload.status
+          ),
+        });
+      case "updateDeliveryDate":
+        return out_({
+          ok: true,
+          order: updateDeliveryDate_(payload.orderId, payload.date !== undefined ? payload.date : payload.deliveryDate),
+        });
+      case "deleteOrder": {
+        /* Accepts every id spelling the clients send (orderId / order_id /
+           id / "Order ID", or nested inside order) so a valid delete is
+           never refused for a key-name mismatch. */
+        var rawOrder = payload.order && typeof payload.order === "object" ? payload.order : null;
+        var deleteId =
+          payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
+            ? payload.orderId
+            : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
+              ? payload.order_id
+              : payload.id !== undefined && payload.id !== null && payload.id !== ""
+                ? payload.id
+                : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
+                  ? payload["Order ID"]
+                  : rawOrder
+                    ? rawOrder.orderId || rawOrder.order_id || rawOrder.id || rawOrder["Order ID"] || ""
+                    : "";
+        var deletedId = deleteOrder_(deleteId);
+        return out_({
+          status: "success",
+          deletedId: deletedId,
+          ok: true,
+          deleted: deletedId,
+          message: "Order deleted successfully",
+        });
+      }
+      case "archiveOrder":
+        return out_({ ok: true, order: archiveOrder_(payload.order || payload) });
+      default:
+        /* Unknown actions error instead of silently inserting — a mistyped
+           action must never create a junk row. */
+        return out_({ error: "Unknown action: " + action });
     }
   } catch (err) {
     return out_({ error: String((err && err.message) || err) });
@@ -305,21 +343,30 @@ function prop_(name, fallback) {
   }
 }
 
+/* Constant-time string comparison (walks the longer input's full length so a
+   crafted value cannot probe a secret byte-by-byte through response timing). */
+function safeEqual_(a, b) {
+  var left = String(a === undefined || a === null ? "" : a);
+  var right = String(b === undefined || b === null ? "" : b);
+  var diff = left.length ^ right.length;
+  var length = Math.max(left.length, right.length);
+  for (var i = 0; i < length; i++) {
+    diff |= (left.charCodeAt(i) || 0) ^ (right.charCodeAt(i) || 0);
+  }
+  return diff === 0;
+}
+
 /* Fail-closed: admin endpoints refuse until ADMIN_API_KEY is configured.
-   The comparison walks the expected key's full length regardless of the
-   input, so a crafted key cannot probe the secret byte-by-byte through
-   response timing. */
+   Accepted credentials are either a valid, unexpired short-lived server
+   token issued by signIn_ or the configured server key itself (server-side
+   tooling / manual checks). Both comparisons are constant-time. */
 function isAdmin_(key) {
   var expected = String(prop_("ADMIN_API_KEY", "") || "");
   if (!expected) return false;
-  var given = String(key === undefined || key === null ? "" : key);
+  var given = String(key === undefined || key === null ? "" : key).trim();
   if (!given) return false;
-  var diff = expected.length ^ given.length;
-  var length = Math.max(expected.length, given.length);
-  for (var i = 0; i < length; i++) {
-    diff |= (given.charCodeAt(i) || 0) ^ (expected.charCodeAt(i) || 0);
-  }
-  return diff === 0;
+  if (given.indexOf("v1.") === 0) return verifyAdminToken_(given, expected);
+  return safeEqual_(given, expected);
 }
 
 function withLock_(fn) {
@@ -1414,6 +1461,55 @@ function updateStock_(id, stock) {
 
 /* ============================ auth ====================================== */
 
+var ADMIN_TOKEN_PREFIX_ = "v1.";
+var ADMIN_TOKEN_DEFAULT_TTL_SECONDS_ = 7200;
+
+function hexFromBytes_(bytes) {
+  var out = "";
+  for (var i = 0; i < bytes.length; i++) {
+    var value = bytes[i] < 0 ? bytes[i] + 256 : bytes[i];
+    out += (value < 16 ? "0" : "") + value.toString(16);
+  }
+  return out;
+}
+
+function hmacHex_(value, secret) {
+  return hexFromBytes_(Utilities.computeHmacSha256Signature(String(value), String(secret)));
+}
+
+function adminTokenTtlSeconds_() {
+  var parsed = parseInt(prop_("ADMIN_SESSION_TTL_SECONDS", String(ADMIN_TOKEN_DEFAULT_TTL_SECONDS_)), 10);
+  if (!isFinite(parsed) || parsed <= 0) return ADMIN_TOKEN_DEFAULT_TTL_SECONDS_;
+  if (parsed < 300) return 300;
+  if (parsed > 86400) return 86400;
+  return parsed;
+}
+
+/* Short-lived signed session token: v1.<expiryMs>.<nonce>.<hmac-sha256>.
+   Signed with the server-only ADMIN_API_KEY; never contains the password. */
+function issueAdminToken_(secret) {
+  var ttlSeconds = adminTokenTtlSeconds_();
+  var expiresAt = Date.now() + ttlSeconds * 1000;
+  var nonce = String(Utilities.getUuid() || "").replace(/-/g, "");
+  if (!nonce) nonce = String(Math.random()).slice(2) + String(Date.now());
+  var body = ADMIN_TOKEN_PREFIX_ + expiresAt + "." + nonce;
+  return body + "." + hmacHex_(body, secret);
+}
+
+function verifyAdminToken_(token, secret) {
+  if (!secret) return false;
+  var parts = String(token || "").split(".");
+  if (parts.length !== 4 || parts[0] !== "v1") return false;
+  if (!/^\d+$/.test(parts[1]) || !/^[a-f0-9]+$/i.test(parts[2]) || !/^[a-f0-9]{64}$/i.test(parts[3])) {
+    return false;
+  }
+  var expiresAt = parseInt(parts[1], 10);
+  if (!isFinite(expiresAt) || expiresAt <= Date.now()) return false;
+  var body = parts[0] + "." + parts[1] + "." + parts[2];
+  var expectedSignature = hmacHex_(body, secret);
+  return safeEqual_(parts[3].toLowerCase(), expectedSignature);
+}
+
 function signIn_(email, password) {
   var expectedEmail = String(prop_("ADMIN_EMAIL", "") || "");
   var expectedPassword = String(prop_("ADMIN_PASSWORD", "") || "");
@@ -1423,19 +1519,20 @@ function signIn_(email, password) {
       "Admin sign-in is not configured (ADMIN_EMAIL / ADMIN_PASSWORD / ADMIN_API_KEY)."
     );
   }
-  var emailOk =
-    String(email === undefined || email === null ? "" : email)
-      .trim()
-      .toLowerCase() === expectedEmail.trim().toLowerCase();
+  var givenEmail = String(email === undefined || email === null ? "" : email)
+    .trim()
+    .toLowerCase();
+  var emailOk = safeEqual_(givenEmail, expectedEmail.trim().toLowerCase());
   var givenPassword = String(password === undefined || password === null ? "" : password);
-  var diff = expectedPassword.length ^ givenPassword.length;
-  var length = Math.max(expectedPassword.length, givenPassword.length);
-  for (var i = 0; i < length; i++) {
-    diff |= (expectedPassword.charCodeAt(i) || 0) ^ (givenPassword.charCodeAt(i) || 0);
-  }
-  var passwordOk = diff === 0;
+  var passwordOk = safeEqual_(givenPassword, expectedPassword);
   if (!emailOk || !passwordOk) throw new Error("Invalid admin credentials.");
-  return { role: "admin", email: expectedEmail, token: runtimeToken };
+  var ttlSeconds = adminTokenTtlSeconds_();
+  return {
+    role: "admin",
+    email: expectedEmail,
+    token: issueAdminToken_(runtimeToken),
+    expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+  };
 }
 
 /* Convenience entry point for a quick manual check from the Apps Script editor. */

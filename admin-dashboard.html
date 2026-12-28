@@ -345,6 +345,38 @@
 
     .content { padding: 2rem; display: flex; flex-direction: column; gap: 1.4rem; }
 
+    .dashboard-error {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.85rem 1rem;
+      font-size: 0.78rem;
+      font-weight: 600;
+      line-height: 1.5;
+      color: #7a2e1f;
+      background: #FBEDE8;
+      border: 1px solid #E7B8A8;
+      border-radius: 14px;
+    }
+
+    .dashboard-error__dismiss {
+      flex: none;
+      padding: 0.35rem 0.7rem;
+      font-family: var(--sans);
+      font-size: 0.6rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #7a2e1f;
+      background: transparent;
+      border: 1px solid #D9A08E;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .dashboard-error__dismiss:hover { background: #F4DDD5; }
+
     /* ---------------- Panels ---------------- */
     .panel {
       background: var(--card);
@@ -1551,6 +1583,11 @@
 
       <main class="content">
 
+        <div class="dashboard-error hidden" id="dashboard-error" role="alert" aria-live="assertive">
+          <span id="dashboard-error-text"></span>
+          <button class="dashboard-error__dismiss" type="button" id="dashboard-error-dismiss" aria-label="Dismiss error message">Dismiss</button>
+        </div>
+
         <!-- ---------- Overview ---------- -->
         <section class="hidden" data-panel="overview">
           <div class="stats-grid" id="stats-grid">
@@ -2016,8 +2053,8 @@
          both the runtime token returned by the backend signIn and the per-tab
          session flag must be present. A hand-edited localStorage preview flag
          (or the old dev-mode client flag) is never sufficient. Every admin
-         read/write is independently re-checked by Code.gs against ADMIN_API_KEY
-         in Script Properties. */
+         read/write is independently re-checked by Code.gs against a valid,
+         unexpired server token signed with ADMIN_API_KEY in Script Properties. */
       const backend = window.LureiBackend || null;
       const backendReady = !!(backend && typeof backend.fetchOrders === "function" && backend.isConfigured());
       const ADMIN_SESSION_KEY = "adminLoggedIn";
@@ -2352,6 +2389,8 @@
          synchronously; loadOrders() refreshes it in the background. */
       let backendOrders = null;
       let lastLoadFailed = false;
+      let ordersLoading = false;
+      let hasLoadedOrders = !backendReady;
 
       const readOrders = () => {
         if (backendReady) return backendOrders || [];
@@ -2456,7 +2495,7 @@
          unavailable. Mirrors gasRequest's timeout, status, empty and HTML
          handling so a fallback can never surface a raw "Failed to fetch". */
       const dashboardFetchWithTimeout = async (url, options, timeoutMs, label) => {
-        const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+        const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 12000;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), limit);
         try {
@@ -2538,7 +2577,36 @@
         return parsed;
       };
 
-      const postAdminActionDirect = (endpoint, payload) => {
+      const redactDashboardUrl = (value) => {
+        const raw = String(value || "");
+        if (!raw) return "";
+        try {
+          const url = new URL(raw, window.location.href);
+          ["apiKey", "key", "token", "password", "email", "user_content_key"].forEach((name) => {
+            if (url.searchParams.has(name)) url.searchParams.set(name, "[redacted]");
+          });
+          return url.toString();
+        } catch {
+          return raw.replace(/([?&](?:apiKey|key|token|password|email|user_content_key)=)[^&#]*/gi, "$1[redacted]");
+        }
+      };
+
+      const logDashboardTransport = (level, details) => {
+        try {
+          const logger = level === "error" ? console.error : level === "warn" ? console.warn : console.info;
+          logger("[Lurei GAS]", {
+            action: details.action || "",
+            transport: details.transport || "",
+            status: details.status === undefined ? null : details.status,
+            finalUrl: redactDashboardUrl(details.finalUrl || ""),
+            responseType: details.responseType || "",
+            contentType: details.contentType || "",
+            error: details.error || undefined,
+          });
+        } catch {}
+      };
+
+      const postAdminActionDirect = async (endpoint, payload) => {
         const bust = (url) => {
           try {
             const u = new URL(url, window.location.href);
@@ -2549,17 +2617,98 @@
             return url + sep + "_t=" + Date.now();
           }
         };
-        return dashboardFetchWithTimeout(
-          bust(endpoint),
-          {
-            method: "POST",
-            cache: "no-store",
-            headers: { "Content-Type": "text/plain", Accept: "application/json" },
-            body: JSON.stringify(payload),
-          },
-          8000,
-          "Google Apps Script backend"
-        ).then(parseAppsScriptResponse);
+        const proxyEndpoint = (() => {
+          try {
+            const base =
+              window.location.origin && window.location.origin !== "null"
+                ? window.location.origin
+                : window.location.href;
+            const proxy = new URL("/api/gas", base);
+            proxy.searchParams.set("action", payload.action || "");
+            if (payload.apiKey) proxy.searchParams.set("apiKey", payload.apiKey);
+            return proxy.toString();
+          } catch {
+            return "";
+          }
+        })();
+        const options = {
+          method: "POST",
+          cache: "no-store",
+          redirect: "follow",
+          credentials: "omit",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload),
+        };
+        const tryTransport = async (transport, url) => {
+          let response = null;
+          try {
+            response = await dashboardFetchWithTimeout(
+              url,
+              options,
+              12000,
+              transport === "relay" ? "Lurei admin relay" : "Google Apps Script backend"
+            );
+          } catch (networkError) {
+            logDashboardTransport("warn", {
+              action: payload.action,
+              transport,
+              status: null,
+              finalUrl: url,
+              responseType: "",
+              contentType: "",
+              error:
+                (networkError && (networkError.code || networkError.name || networkError.message)) ||
+                "network",
+            });
+            throw networkError;
+          }
+          const diag = {
+            action: payload.action,
+            transport,
+            status: response.status,
+            finalUrl: response.url || url,
+            responseType: response.type || "",
+            contentType:
+              (response.headers && typeof response.headers.get === "function" &&
+                response.headers.get("content-type")) ||
+              "",
+          };
+          try {
+            const parsed = await parseAppsScriptResponse(response);
+            logDashboardTransport("info", diag);
+            return parsed;
+          } catch (parseError) {
+            logDashboardTransport("warn", Object.assign({}, diag, {
+              error: (parseError && (parseError.code || parseError.message)) || "response error",
+            }));
+            throw parseError;
+          }
+        };
+        const isFallbackCandidate = (directError) => {
+          const code = (directError && directError.code) || "";
+          return (
+            code === "NETWORK" ||
+            code === "TIMEOUT" ||
+            code === "HTML" ||
+            code === "NON_JSON" ||
+            code === "EMPTY" ||
+            code === "HTTP_403" ||
+            code === "HTTP_404" ||
+            code === "HTTP_429" ||
+            /^HTTP_5\d\d$/.test(code)
+          );
+        };
+        try {
+          return await tryTransport("direct", bust(endpoint));
+        } catch (directError) {
+          if (!proxyEndpoint || !isFallbackCandidate(directError)) throw directError;
+          try {
+            return await tryTransport("relay", bust(proxyEndpoint));
+          } catch (proxyError) {
+            if (proxyError && proxyError.code === "HTTP_404") throw directError;
+            throw proxyError;
+          }
+        }
       };
 
       /* Guards the background pollers below: a slow Sheet response must never
@@ -2575,11 +2724,13 @@
         if (!backendReady) {
           renderAll();
           if (!silent) hideToast();
-          return Promise.resolve();
+          return Promise.resolve(true);
         }
-        if (syncInFlight) return Promise.resolve();
+        if (syncInFlight) return Promise.resolve(false);
 
         syncInFlight = true;
+        ordersLoading = true;
+        renderAll();
         return withSyncRetry(() => backend.fetchOrders())
           .then((rows) => {
             const list = Array.isArray(rows) ? rows.map(fromBackendRow).filter(Boolean) : [];
@@ -2587,27 +2738,35 @@
                takes the last five, so reverse to keep newest-at-top. */
             backendOrders = list.reverse();
             lastLoadFailed = false;
+            hasLoadedOrders = true;
             renderAll();
+            clearDashboardError();
             if (!silent) hideToast();
+            return true;
           })
           .catch((error) => {
             lastLoadFailed = true;
+            hasLoadedOrders = true;
             console.warn("[Orders] could not load from Google Sheets:", error && error.message);
             if (isAuthFailure(error)) {
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
-              return;
+              return false;
             }
+            const message =
+              "Could not load orders: " +
+              describeSyncError(error, "order database unreachable") +
+              (backendOrders && backendOrders.length ? " Showing the last known list." : "");
             if (!silent) {
-              showToast(
-                "Could not load orders: " +
-                  describeSyncError(error, "order database unreachable") +
-                  " Showing the last known list."
-              );
+              showToast(message);
+              showDashboardError(message);
             }
             renderAll();
+            return false;
           })
-          .then(() => {
+          .finally(() => {
             syncInFlight = false;
+            ordersLoading = false;
+            renderAll();
           });
       };
 
@@ -2890,6 +3049,9 @@
       const logExport = $("#log-export");
 
       const toastEl = $("#admin-toast");
+      const dashboardErrorEl = $("#dashboard-error");
+      const dashboardErrorText = $("#dashboard-error-text");
+      const dashboardErrorDismiss = $("#dashboard-error-dismiss");
 
       /* Executive analytics */
       const analyticsNote = $("#analytics-note");
@@ -2942,12 +3104,30 @@
         toastEl.textContent = "";
       };
 
+      const showDashboardError = (message) => {
+        if (!dashboardErrorEl || !dashboardErrorText) return;
+        dashboardErrorText.textContent = String(message || "Something went wrong. Please try again.");
+        dashboardErrorEl.classList.remove("hidden");
+      };
+
+      const clearDashboardError = () => {
+        if (!dashboardErrorEl || !dashboardErrorText) return;
+        dashboardErrorEl.classList.add("hidden");
+        dashboardErrorText.textContent = "";
+      };
+
+      if (dashboardErrorDismiss) {
+        dashboardErrorDismiss.addEventListener("click", clearDashboardError);
+      }
+
       let redirectingToLogin = false;
       const handleAuthFailureRedirect = (message) => {
         if (redirectingToLogin) return;
         redirectingToLogin = true;
         clearStoredAdminSession();
-        showToast(message || "Admin session expired. Please sign in again.");
+        const text = message || "Admin session expired. Please sign in again.";
+        showToast(text);
+        showDashboardError(text);
         window.setTimeout(() => window.location.replace("admin-login.html"), 900);
       };
 
@@ -3164,6 +3344,28 @@
           });
       };
 
+      /* Runs a row action with an in-flight guard and always settles the
+         button, even if a handler throws synchronously or rejects. */
+      const runRowAction = (button, task, onResult) => {
+        if (!button || button.disabled) return;
+        button.disabled = true;
+        Promise.resolve()
+          .then(task)
+          .then((result) => {
+            if (typeof onResult === "function") onResult(result);
+          })
+          .catch((error) => {
+            console.warn("[Orders] row action failed:", error && error.message);
+            const message =
+              "Action failed: " + describeSyncError(error, "please retry.");
+            showToast(message);
+            showDashboardError(message);
+          })
+          .finally(() => {
+            if (button.isConnected) button.disabled = false;
+          });
+      };
+
       /* Filing asks first because it has no way back, and delete asks first
          because it removes the row for good without filing it anywhere. */
       const handleReportClick = (event) => {
@@ -3183,14 +3385,16 @@
           "analytics charts all update, and the order leaves the live board."
         )) return;
 
-        button.disabled = true;
-        addOrderToReport(orderId).then((filed) => {
-          if (filed) {
-            showToast("Order " + orderId + " filed in the Monthly Report and counted as revenue.");
-          } else {
-            button.disabled = false;
+        runRowAction(
+          button,
+          () => addOrderToReport(orderId),
+          (filed) => {
+            if (filed) {
+              clearDashboardError();
+              showToast("Order " + orderId + " filed in the Monthly Report and counted as revenue.");
+            }
           }
-        });
+        );
       };
 
       const handleDeleteClick = (event) => {
@@ -3199,14 +3403,13 @@
 
         const orderId = button.dataset.deleteId;
         if (!window.confirm("Are you sure you want to delete this order?")) return;
-        button.disabled = true;
-        deleteOrderForGood(orderId).then((deleted) => {
-          if (!deleted) {
-            /* Only reachable on a genuine refusal, and renderAll() has already
-               rebuilt the row by then, so this detached button is off screen anyway. */
-            button.disabled = false;
+        runRowAction(
+          button,
+          () => deleteOrderForGood(orderId),
+          (deleted) => {
+            if (deleted) clearDashboardError();
           }
-        });
+        );
       };
 
       /* Deletes a confirmed order out of the log for good, which is the only
@@ -3298,14 +3501,13 @@
           "order count drops by one, and the entry is removed from the database."
         )) return;
 
-        button.disabled = true;
-        deleteLoggedOrderForGood(orderId).then((deleted) => {
-          if (!deleted) {
-            /* Only reachable on a genuine refusal, and renderAll() has already
-               rebuilt the row by then, so this detached button is off screen anyway. */
-            button.disabled = false;
+        runRowAction(
+          button,
+          () => deleteLoggedOrderForGood(orderId),
+          (deleted) => {
+            if (deleted) clearDashboardError();
           }
-        });
+        );
       };
 
       /* ---------------- Overview ----
@@ -3376,15 +3578,18 @@
            newest of the shop. */
         const scopedLive = scope ? filterOrders(liveOrders, scope) : liveOrders;
         const recent = scopedLive.slice(-5).reverse();
+        const initialLoading = backendReady && !hasLoadedOrders;
         recentOrdersBody.innerHTML = "";
-        recentOrdersEmpty.classList.toggle("hidden", recent.length > 0);
+        recentOrdersEmpty.classList.toggle("hidden", recent.length > 0 || initialLoading);
 
         const scopeClause = scope ? periodClause(scope.meta) : "";
-        recentOrdersHint.textContent = recent.length
-          ? "Showing " + recent.length + " latest of " + scopedLive.length + (scopeClause ? " " + scopeClause : "")
-          : scope
-            ? "No orders " + scopeClause
-            : "Latest activity";
+        recentOrdersHint.textContent = initialLoading
+          ? "Loading orders..."
+          : recent.length
+            ? "Showing " + recent.length + " latest of " + scopedLive.length + (scopeClause ? " " + scopeClause : "")
+            : scope
+              ? "No orders " + scopeClause
+              : "Latest activity";
 
         /* The static copy explains how an order arrives, which is the wrong
            answer once a timeframe has filtered the board down to nothing. */
@@ -3419,9 +3624,14 @@
 
       /* ---------------- Orders table ---------------- */
       const renderOrders = (orders) => {
+        const initialLoading = backendReady && !hasLoadedOrders;
         ordersBody.innerHTML = "";
-        ordersEmpty.classList.toggle("hidden", orders.length > 0);
-        ordersHint.textContent = orders.length === 1 ? "1 order" : orders.length + " orders";
+        ordersEmpty.classList.toggle("hidden", orders.length > 0 || initialLoading);
+        ordersHint.textContent = initialLoading
+          ? "Loading orders..."
+          : orders.length === 1
+            ? "1 order"
+            : orders.length + " orders";
 
         orders
           .slice()
@@ -3475,8 +3685,9 @@
 
       /* Backend Google Sheets sync: POSTs to the Apps Script Web App with
          action 'updateOrderStatus'. Prefers the shared backend client
-         (script.js), falling back to a direct fetch against APPS_SCRIPT_URL
-         so the toggle works even if only one of the two is available.
+         (script.js), falling back to postAdminActionDirect (direct fetch then
+         same-origin /api/gas relay) so the toggle works even if only one of
+         the two is available.
          Transient lock/HTML errors retry once after 1s via withSyncRetry at
          the call site; this helper stays a single attempt so retries compose
          in exactly one place. */
@@ -3554,15 +3765,18 @@
         return withSyncRetry(() => postAdminActionDirect(endpoint, payload));
       };
 
-      /* One delegated handler for both live tables. Local-first: the in-memory
-         order and localStorage are updated before anything touches the network,
-         the pill repaints immediately, and the Sheet sync runs in the
-         background. A failed sync is logged only - the change already stuck
-         locally, so the badge is never rolled back and no error toast fires. */
+      const pendingPaymentOrders = new Set();
+      const pendingDeliveryOrders = new Set();
+
+      /* One delegated handler for both live tables. The pill repaints
+         immediately (local-first), then the Sheet sync runs with retry. A
+         server refusal rolls the optimistic change back and surfaces an
+         error instead of silently leaving the Sheet and UI out of sync. */
       const handlePaymentStatusClick = (event) => {
         const button = event.target.closest(".pay-status");
-        if (!button) return;
+        if (!button || button.disabled) return;
         const orderId = button.dataset.payId;
+        if (!orderId || pendingPaymentOrders.has(orderId)) return;
         const orders = readOrders();
         const target = orders.find((order) => order.orderId === orderId);
         if (!target) {
@@ -3571,43 +3785,51 @@
         }
 
         const wasCompleted = normalizePaymentStatus(target) === "completed";
+        const previousStatus = wasCompleted ? "completed" : "pending";
         const nextCompleted = !wasCompleted;
         const nextStatus = nextCompleted ? "completed" : "pending";
         const nextLabel = nextCompleted ? "Completed" : "Pending";
         const serverId = target._rowId || target.orderId || orderId;
 
-        /* 1. Local-first: mutate the state array, mirror it to localStorage,
-           then repaint. All synchronous, so the green "PAYMENT COMPLETED"
-           badge appears the instant the owner clicks. */
+        pendingPaymentOrders.add(orderId);
         target.paymentStatus = nextStatus;
         persistOrdersLocally(orders);
         paintPaymentBadge(button, nextCompleted);
         renderAll();
         showToast("Payment marked " + nextLabel);
 
-        /* 2. Background sync. A refusal is logged, never surfaced, because the
-           local record already holds the new value. */
-        if (backendReady && backend) {
-          try {
-            syncOrderPaymentStatusToSheets(serverId, nextStatus)
-              .catch((error) => {
-                console.warn("[Orders] payment status background sync failed:", error && error.message);
-                if (isAuthFailure(error)) {
-                  handleAuthFailureRedirect("Admin session expired. Please sign in again.");
-                }
-              });
-          } catch (error) {
-            console.warn("[Orders] payment status background sync failed:", error && error.message);
+        if (!backendReady) {
+          pendingPaymentOrders.delete(orderId);
+          return;
+        }
+
+        Promise.resolve()
+          .then(() => syncOrderPaymentStatusToSheets(serverId, nextStatus))
+          .then(() => {
+            pendingPaymentOrders.delete(orderId);
+            clearDashboardError();
+          })
+          .catch((error) => {
+            pendingPaymentOrders.delete(orderId);
+            target.paymentStatus = previousStatus;
+            persistOrdersLocally(orders);
+            renderAll();
+            console.warn("[Orders] payment status update failed:", error && error.message);
             if (isAuthFailure(error)) {
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return;
             }
-          }
-        }
+            const message =
+              "Could not save the payment status: " +
+              describeSyncError(error, "please retry.");
+            showToast(message);
+            showDashboardError(message);
+          });
       };
 
       ordersBody.addEventListener("click", (event) => {
         const button = event.target.closest(".status-toggle, .status-badge");
-        if (!button) return;
+        if (!button || button.disabled) return;
         const orderId = button.dataset.orderId;
         const orders = readOrders();
         const target = orders.find((order) => order.orderId === orderId);
@@ -3619,9 +3841,9 @@
         /* Toggle between "Pending" and "Delivered" (capitalised: the Sheet's
            Status column uses Title Case, and the success toast reads
            "Status updated to Delivered"). */
-        const nextDelivered = !isDelivered(target);
-        const nextStatus = nextDelivered ? "Delivered" : "Pending";
         const previousDelivered = isDelivered(target);
+        const nextDelivered = !previousDelivered;
+        const nextStatus = nextDelivered ? "Delivered" : "Pending";
         const serverId = target._rowId || target.orderId || orderId;
 
         /* Immediate UI update: repaint the badge before the network round-trip
@@ -3631,15 +3853,18 @@
         button.disabled = true;
 
         const settle = () => {
-          button.disabled = false;
           renderAll();
+          clearDashboardError();
           showToast("Status updated to " + nextStatus);
         };
 
         const rollback = () => {
           target.status = previousDelivered ? "Delivered" : "Pending";
-          paintStatusBadge(button, previousDelivered);
-          button.disabled = false;
+          if (button.isConnected) {
+            paintStatusBadge(button, previousDelivered);
+            button.disabled = false;
+          }
+          renderAll();
         };
 
         if (!backendReady) {
@@ -3648,7 +3873,8 @@
           return;
         }
 
-        syncOrderStatusToSheets(serverId, nextStatus)
+        Promise.resolve()
+          .then(() => syncOrderStatusToSheets(serverId, nextStatus))
           .then(() => {
             settle();
           })
@@ -3659,10 +3885,11 @@
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return;
             }
-            showToast(
+            const message =
               "Could not save the status change: " +
-                describeSyncError(error, "please retry.")
-            );
+              describeSyncError(error, "please retry.");
+            showToast(message);
+            showDashboardError(message);
           });
       });
 
@@ -3748,6 +3975,10 @@
         }
 
         if (nextDate === previousDate) return;
+        if (!orderId || pendingDeliveryOrders.has(orderId)) {
+          input.value = previousDate;
+          return;
+        }
 
         const orders = readOrders();
         const target = orders.find((order) => order.orderId === orderId);
@@ -3757,10 +3988,10 @@
           return;
         }
 
-        /* Local-first: update the in-memory state and localStorage before the
-           network, then repaint. renderAll() reads the mutated target (backend
-           mode) or the freshly cached row (local mode), so the selected date
-           shows on the pill immediately and is never reverted. */
+        const serverId = target._rowId || target.orderId || orderId;
+        pendingDeliveryOrders.add(orderId);
+
+        /* Optimistic update: repaint immediately, then persist to Sheets. */
         target.requestedDeliveryDate = nextDate;
         persistOrdersLocally(orders);
         input.setAttribute("data-previous", nextDate);
@@ -3771,25 +4002,40 @@
           (nextDate ? "set to " + formatShortDate(nextDate) : "cleared") + "."
         );
 
-        /* Background sync. A refusal is logged, never surfaced, because the
-           date is already saved locally. */
-        if (backendReady && backend && typeof backend.updateOrderDeliveryDate === "function") {
-          const deliveryId = target.orderId || orderId;
-          try {
-            Promise.resolve(backend.updateOrderDeliveryDate(deliveryId, nextDate))
-              .catch((error) => {
-                console.warn("[Orders] delivery date background sync failed:", error && error.message);
-                if (isAuthFailure(error)) {
-                  handleAuthFailureRedirect("Admin session expired. Please sign in again.");
-                }
-              });
-          } catch (error) {
-            console.warn("[Orders] delivery date background sync failed:", error && error.message);
+        if (!backendReady) {
+          pendingDeliveryOrders.delete(orderId);
+          return;
+        }
+
+        Promise.resolve()
+          .then(() => {
+            if (!backend || typeof backend.updateOrderDeliveryDate !== "function") {
+              throw new Error("Delivery date updates are unavailable in this build.");
+            }
+            return withSyncRetry(() =>
+              backend.updateOrderDeliveryDate(serverId, nextDate)
+            );
+          })
+          .then(() => {
+            pendingDeliveryOrders.delete(orderId);
+            clearDashboardError();
+          })
+          .catch((error) => {
+            pendingDeliveryOrders.delete(orderId);
+            target.requestedDeliveryDate = previousDate;
+            persistOrdersLocally(orders);
+            renderAll();
+            console.warn("[Orders] delivery date update failed:", error && error.message);
             if (isAuthFailure(error)) {
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return;
             }
-          }
-        }
+            const message =
+              "Could not save the delivery date: " +
+              describeSyncError(error, "please retry.");
+            showToast(message);
+            showDashboardError(message);
+          });
       };
 
       [recentOrdersBody, ordersBody].forEach((body) => {
@@ -5188,15 +5434,19 @@
          another device - has to move the Overview tiles too. Silent background
          polls pass { silent:true } to skip toasts; transient failures retry
          once after 1s. */
+      let archivedInFlight = false;
       const loadArchivedOrders = (options) => {
+        const silent = Boolean(options && options.silent);
         archivedOrders = readStoredArchive();
         sortArchivedOrders();
 
         if (!backendReady || !backend || typeof backend.fetchCompletedOrders !== "function") {
           renderAll();
-          return Promise.resolve();
+          return Promise.resolve(true);
         }
+        if (archivedInFlight) return Promise.resolve(false);
 
+        archivedInFlight = true;
         return withSyncRetry(() => backend.fetchCompletedOrders())
           .then((rows) => {
             const list = Array.isArray(rows) ? rows.map(fromCompletedRow).filter(Boolean) : [];
@@ -5211,6 +5461,8 @@
             sortArchivedOrders();
             writeStoredArchive();
             renderAll();
+            clearDashboardError();
+            return true;
           })
           .catch((error) => {
             console.warn(
@@ -5219,9 +5471,20 @@
             );
             if (isAuthFailure(error)) {
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
-              return;
+              return false;
+            }
+            if (!silent) {
+              const message =
+                "Could not load the Monthly Report log: " +
+                describeSyncError(error, "please retry.");
+              showToast(message);
+              showDashboardError(message);
             }
             renderAll();
+            return false;
+          })
+          .finally(() => {
+            archivedInFlight = false;
           });
       };
 
@@ -6116,7 +6379,24 @@ const exportCSV = () => {
       });
 
       $("#log-refresh").addEventListener("click", () => {
-        loadArchivedOrders().then(() => showToast("Monthly Report log refreshed."));
+        const button = $("#log-refresh");
+        if (!button || button.disabled) return;
+        button.disabled = true;
+        Promise.resolve()
+          .then(() => loadArchivedOrders())
+          .then((loaded) => {
+            if (loaded) showToast("Monthly Report log refreshed.");
+          })
+          .catch((error) => {
+            const message =
+              "Could not refresh the Monthly Report log: " +
+              describeSyncError(error, "please retry.");
+            showToast(message);
+            showDashboardError(message);
+          })
+          .finally(() => {
+            button.disabled = false;
+          });
       });
 
       /* ---------------- Export menu ---------------- */
@@ -6158,7 +6438,24 @@ const exportCSV = () => {
 
       $("#menu-toggle").addEventListener("click", () => sidebar.classList.toggle("is-open"));
       $("#refresh-orders").addEventListener("click", () => {
-        loadOrders().then(() => showToast("Order data refreshed."));
+        const button = $("#refresh-orders");
+        if (!button || button.disabled) return;
+        button.disabled = true;
+        Promise.resolve()
+          .then(() => loadOrders())
+          .then((loaded) => {
+            if (loaded) showToast("Order data refreshed.");
+          })
+          .catch((error) => {
+            const message =
+              "Could not refresh orders: " +
+              describeSyncError(error, "please retry.");
+            showToast(message);
+            showDashboardError(message);
+          })
+          .finally(() => {
+            button.disabled = false;
+          });
       });
       $("#admin-logout").addEventListener("click", () => {
         try {
@@ -6241,8 +6538,19 @@ const exportCSV = () => {
       updateCurrencyUI();
       showSection("overview");
       verifyBackendSession();
-      loadArchivedOrders();
-      loadOrders();
+      loadArchivedOrders().catch((error) => {
+        console.warn("[Monthly Report] initial load failed:", error && error.message);
+        showDashboardError(
+          "Could not load the Monthly Report: " +
+            describeSyncError(error, "please retry.")
+        );
+      });
+      loadOrders().catch((error) => {
+        console.warn("[Orders] initial load failed:", error && error.message);
+        showDashboardError(
+          "Could not load orders: " + describeSyncError(error, "please retry.")
+        );
+      });
     })();
   </script>
 </body>

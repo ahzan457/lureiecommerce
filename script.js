@@ -23,11 +23,11 @@
   /* Deployed Google Apps Script Web App (Deploy > New deployment > Web app,
      Execute as: Me, Who has access: Anyone).
      Keep the trailing /exec - the /dev URL only works while you are editing. */
-  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzZ96UBRIEiSpq_geldn4hoiQbo08mpX3MyLxInpFlqreulIb4gz5XVBW2yqi6TuX40/exec";
+  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzNM1_yMCIVpg-IuVMKS0AkfFslg3jeKm6ZtdOSZr8BajSscuhxX9DRmrHhP359zyQ3/exec";
 
   /* Admin credentials are never bundled in client code. The operator signs in
-     through the Apps Script "signIn" action, which returns the server-held
-     ADMIN_API_KEY token; it is kept only for this tab in sessionStorage. */
+     through the Apps Script "signIn" action, which returns a short-lived
+     server-signed token; it is kept only for this tab in sessionStorage. */
   const ADMIN_TOKEN_STORAGE_KEY = "lurei_admin_token";
 
   const readAdminToken = () => {
@@ -49,7 +49,10 @@
 
   const CONFIG = {
     APPS_SCRIPT_URL,
-    REQUEST_TIMEOUT_MS: 8000,
+    /* Same-origin Vercel serverless relay (api/gas.js). Used only when the
+       direct cross-origin Apps Script request is blocked by the browser. */
+    APPS_SCRIPT_PROXY_PATH: "/api/gas",
+    REQUEST_TIMEOUT_MS: 12000,
     PAGE_SIZE: 4,
     CURRENCY_RATE: 26.08, // 1 AED = 26.08 INR
     CONTACT_EMAIL: "lureiaccessories@gmail.com",
@@ -69,11 +72,14 @@
      connection fails with a clear, coded error instead of an indefinite
      spinner or a raw browser "Failed to fetch" TypeError. */
   const fetchWithTimeout = async (url, options, timeoutMs, label) => {
-    const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 8000;
+    const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : CONFIG.REQUEST_TIMEOUT_MS;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), limit);
     try {
-      return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
+      return await fetch(
+        url,
+        Object.assign({ redirect: "follow" }, options || {}, { signal: controller.signal })
+      );
     } catch (error) {
       if (error && error.name === "AbortError") {
         throw makeCodedError(
@@ -93,13 +99,53 @@
     }
   };
 
+  /* Redact secrets from diagnostic URLs before they reach the console. */
+  const redactDiagnosticUrl = (value) => {
+    const raw = String(value || "");
+    if (!raw) return "";
+    try {
+      const url = new URL(raw, window.location.href);
+      ["apiKey", "key", "token", "password", "email", "user_content_key"].forEach((name) => {
+        if (url.searchParams.has(name)) url.searchParams.set(name, "[redacted]");
+      });
+      return url.toString();
+    } catch {
+      return raw.replace(
+        /([?&](?:apiKey|key|token|password|email|user_content_key)=)[^&#]*/gi,
+        "$1[redacted]"
+      );
+    }
+  };
+
+  /* Structured transport diagnostics: action, transport, HTTP status, final
+     URL (redacted), response type/content type and duration. Never logs
+     request bodies, credentials or admin tokens. */
+  const logGasDiagnostic = (level, details) => {
+    try {
+      const line = {
+        action: details.action || "",
+        transport: details.transport || "",
+        method: details.method || "",
+        status: details.status === undefined ? null : details.status,
+        finalUrl: redactDiagnosticUrl(details.finalUrl || ""),
+        responseType: details.responseType || "",
+        contentType: details.contentType || "",
+        durationMs: details.durationMs === undefined ? null : details.durationMs,
+      };
+      if (details.error) line.error = String(details.error);
+      const logger =
+        level === "error" ? console.error : level === "warn" ? console.warn : console.info;
+      logger("[Lurei GAS]", line);
+    } catch {}
+  };
+
   /* Converts any fetch/Apps Script failure into an operator-readable message
      that distinguishes network/CORS/redirect/deployment failures from bad
      admin credentials. Never leaks raw "Failed to fetch". */
   const normalizeErrorMessage = (error, fallback) => {
     const raw = String((error && error.message) || error || "").trim();
     const code = (error && error.code) || "";
-    if (/invalid admin credentials|invalid credentials|unauthorized/i.test(raw)) {
+    if (/invalid admin credentials|invalid admin email or password|invalid credentials|unauthorized/i.test(raw)) {
       return "Invalid Admin Email or Password.";
     }
     if (code === "TIMEOUT" || /timed out|timeout|aborted/i.test(raw)) {
@@ -134,11 +180,11 @@
   const authErrorMessage = (error) => {
     const raw = String((error && error.message) || error || "");
     const code = (error && error.code) || "";
-    if (/invalid admin credentials|invalid credentials/i.test(raw)) {
+    if (/invalid admin credentials|invalid admin email or password|invalid credentials/i.test(raw)) {
       return "Invalid Admin Email or Password.";
     }
-    if (code === "NETWORK") {
-      return "Could not reach the admin service. Check your internet connection; if the Apps Script Web App is live, confirm it is deployed with access 'Anyone' (the browser may be blocking a redirect/CORS response).";
+    if (code === "NETWORK" || code === "TIMEOUT") {
+      return "Could not reach the admin service. Check your internet connection and try again.";
     }
     return normalizeErrorMessage(error, "Invalid Admin Email or Password.");
   };
@@ -437,6 +483,28 @@
     return url.toString();
   };
 
+  /* Same-origin relay through the Vercel serverless function (api/gas.js).
+     Used as the fallback when the browser blocks the direct Apps Script
+     cross-origin fetch/redirect. It returns readable JSON (never opaque). */
+  const gasProxyEndpoint = (action, withKey) => {
+    const path = String(CONFIG.APPS_SCRIPT_PROXY_PATH || "/api/gas").trim();
+    if (!path) return "";
+    try {
+      const base = window.location.origin && window.location.origin !== "null"
+        ? window.location.origin
+        : window.location.href;
+      const url = new URL(path, base);
+      url.searchParams.set("action", action);
+      if (withKey) {
+        const token = readAdminToken();
+        if (token) url.searchParams.set("apiKey", token);
+      }
+      return url.toString();
+    } catch {
+      return "";
+    }
+  };
+
   const gasConfigured = () => !!String(CONFIG.APPS_SCRIPT_URL || "").trim();
 
   /** Apps Script ignores HTTP status codes, so errors arrive as __status.
@@ -446,12 +514,23 @@
     const status = payload && payload.__status;
     if (status && Number(status) >= 400) {
       const message = String((payload && payload.error) || `Apps Script HTTP ${status}`);
-      const authish = Number(status) === 401 || /unauthorized|invalid admin credentials/i.test(message);
+      const authish =
+        Number(status) === 401 ||
+        /unauthorized|invalid admin credentials|invalid admin email or password|admin sign-in required/i.test(message);
       throw makeCodedError(message, authish ? "AUTH" : "API_" + Number(status));
     }
     if (payload && !Array.isArray(payload) && payload.error) {
       const message = String(payload.error);
-      const authish = /unauthorized|invalid admin credentials/i.test(message);
+      const authish = /unauthorized|invalid admin credentials|invalid admin email or password|admin sign-in required/i.test(message);
+      throw makeCodedError(message, authish ? "AUTH" : "API");
+    }
+    /* Fail closed on explicit refusal envelopes even if a deployment omits
+       the error text. An { ok: false } payload is never a success. */
+    if (payload && !Array.isArray(payload) && typeof payload === "object" && payload.ok === false) {
+      const message = String(
+        payload.error || payload.message || "The Apps Script backend refused the request."
+      );
+      const authish = /unauthorized|invalid admin credentials|invalid admin email or password|admin sign-in required/i.test(message);
       throw makeCodedError(message, authish ? "AUTH" : "API");
     }
     return payload;
@@ -470,6 +549,7 @@
        as UI errors. Writes stay idempotent by Order ID, so the retry is safe. */
     const isTransientGasError = (err) => {
       const code = (err && err.code) || "";
+      if (err && err.noRetry) return false;
       if (code === "NETWORK" || code === "AUTH" || code === "STORAGE") return false;
       if (/^API_(429|500|502|503|504)$/.test(code)) return true;
       if (
@@ -495,6 +575,17 @@
         /ScriptError|Exception: /.test(msg)
       );
     };
+    const isTransportFallbackError = (err) => {
+      const code = (err && err.code) || "";
+      if (code === "CONFIG" || code === "AUTH" || code === "STORAGE" || code === "API") {
+        return false;
+      }
+      if (code === "NETWORK" || code === "TIMEOUT" || code === "HTML" || code === "NON_JSON" || code === "EMPTY") {
+        return true;
+      }
+      if (code === "HTTP_403" || code === "HTTP_404" || code === "HTTP_429") return true;
+      return /^HTTP_5\d\d$/.test(code);
+    };
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const withBuster = (url) => {
       try {
@@ -507,78 +598,237 @@
       }
     };
 
-    const attempt = async () => {
-      const endpoint = withBuster(gasEndpoint(action, withKey));
+    const executeTransport = async (transport, method) => {
+      const rawEndpoint =
+        transport === "proxy" ? gasProxyEndpoint(action, withKey) : gasEndpoint(action, withKey);
+      const endpoint = withBuster(rawEndpoint);
       if (!endpoint) throw makeCodedError("APPS_SCRIPT_URL not configured", "CONFIG");
+      const startedAt = Date.now();
+      const baseDiag = {
+        action,
+        transport,
+        method,
+        status: null,
+        finalUrl: endpoint,
+        responseType: "",
+        contentType: "",
+        durationMs: 0,
+      };
 
-      const response = body
-        ? await fetchWithTimeout(
-            endpoint,
-            {
-              method: "POST",
-              cache: "no-store",
-              /* text/plain keeps this a CORS-simple request: application/json
-                 triggers a preflight OPTIONS the Apps Script endpoint never
-                 answers, so every admin write fails before it is sent. The
-                 script parses postData.contents as JSON regardless of the
-                 content type, so nothing server-side changes. */
-              headers: { "Content-Type": "text/plain", Accept: "application/json" },
-              body: JSON.stringify(
-                withKey ? Object.assign({ apiKey: runtimeToken }, body) : body
-              ),
-            },
-            CONFIG.REQUEST_TIMEOUT_MS,
-            "Google Apps Script backend"
-          )
-        : await fetchWithTimeout(
-            endpoint,
-            {
-              method: "GET",
-              cache: "no-store",
-              headers: { Accept: "application/json" },
-            },
-            CONFIG.REQUEST_TIMEOUT_MS,
-            "Google Apps Script backend"
-          );
+      /* CORS-simple request: redirect:"follow", no custom preflight headers,
+         text/plain;charset=utf-8 POST body so Apps Script can parse it. */
+      const options = body
+        ? {
+            method: "POST",
+            cache: "no-store",
+            redirect: "follow",
+            credentials: "omit",
+            headers: { "Content-Type": "text/plain;charset=utf-8" },
+            body: JSON.stringify(
+              withKey ? Object.assign({ apiKey: runtimeToken }, body) : body
+            ),
+          }
+        : {
+            method: "GET",
+            cache: "no-store",
+            redirect: "follow",
+            credentials: "omit",
+          };
+
+      let response;
+      try {
+        response = await fetchWithTimeout(
+          endpoint,
+          options,
+          CONFIG.REQUEST_TIMEOUT_MS,
+          transport === "proxy" ? "Lurei admin relay" : "Google Apps Script backend"
+        );
+      } catch (fetchError) {
+        logGasDiagnostic("warn", Object.assign({}, baseDiag, {
+          durationMs: Date.now() - startedAt,
+          error: (fetchError && (fetchError.code || fetchError.name || fetchError.message)) || "network",
+        }));
+        throw fetchError;
+      }
+
+      const status = response.status;
+      const finalUrl = response.url || endpoint;
+      const responseType = response.type || "";
+      const contentType =
+        (response.headers && typeof response.headers.get === "function" &&
+          response.headers.get("content-type")) ||
+        "";
+      const diag = {
+        action,
+        transport,
+        method,
+        status,
+        finalUrl,
+        responseType,
+        contentType,
+        durationMs: Date.now() - startedAt,
+      };
+
+      if (/^opaque/.test(responseType) || !status) {
+        const opaqueError = makeCodedError(
+          "Google Apps Script returned an opaque response that could not be read.",
+          "NETWORK"
+        );
+        opaqueError.diagnostic = diag;
+        logGasDiagnostic("warn", Object.assign({}, diag, { error: "OPAQUE" }));
+        throw opaqueError;
+      }
 
       if (!response.ok) {
-        const status = response.status;
-        throw makeCodedError(
-          status === 404
-            ? "Google Apps Script responded with HTTP 404 (deployment not found)."
-            : `Google Apps Script responded with HTTP ${status}`,
-          "HTTP_" + status
-        );
+        /* Relay and deployment failures usually carry a JSON { error } body;
+           read it so the operator sees the real refusal (AUTH/HTTP code)
+           instead of a bare status line. */
+        let errorText = "";
+        try {
+          errorText = await response.text();
+        } catch {}
+        let parsedError = null;
+        if (errorText && errorText.trim()) {
+          try {
+            parsedError = JSON.parse(errorText);
+          } catch {}
+        }
+        const detail =
+          parsedError && typeof parsedError === "object" && !Array.isArray(parsedError)
+            ? String(parsedError.error || parsedError.message || "").trim()
+            : "";
+        const authish =
+          status === 401 ||
+          (!!detail &&
+            /unauthorized|invalid admin credentials|invalid admin email or password|admin sign-in required/i.test(detail));
+        let errorCode = authish ? "AUTH" : "HTTP_" + status;
+        let errorMessage;
+        if (authish) {
+          errorMessage = detail || "Unauthorized";
+        } else if (status === 404) {
+          errorMessage = detail
+            ? `Google Apps Script responded with HTTP 404: ${detail}`
+            : "Google Apps Script responded with HTTP 404 (deployment not found).";
+        } else {
+          errorMessage = detail
+            ? `Google Apps Script responded with HTTP ${status}: ${detail}`
+            : `Google Apps Script responded with HTTP ${status}`;
+        }
+        const httpError = makeCodedError(errorMessage, errorCode);
+        httpError.status = status;
+        httpError.diagnostic = diag;
+        logGasDiagnostic("warn", Object.assign({}, diag, { error: errorCode }));
+        throw httpError;
       }
+
       let text = "";
       try {
         text = await response.text();
       } catch (readError) {
-        throw makeCodedError(
+        const readFailure = makeCodedError(
           "Could not read the response from Google Apps Script.",
           "NETWORK",
           readError
         );
+        logGasDiagnostic("warn", Object.assign({}, diag, { durationMs: Date.now() - startedAt, error: "READ" }));
+        throw readFailure;
       }
+
       if (!text || !text.trim()) {
-        throw makeCodedError("Google Apps Script returned an empty response.", "EMPTY");
+        logGasDiagnostic("warn", Object.assign({}, diag, { durationMs: Date.now() - startedAt, error: "EMPTY" }));
+        const emptyError = makeCodedError("Google Apps Script returned an empty response.", "EMPTY");
+        emptyError.noRetry = false;
+        throw emptyError;
       }
+
       /* Apps Script quota/lock failures arrive as an HTML error page with
          HTTP 200 — detect the markup and treat it as transient so the
          retry below fires instead of JSON.parse throwing a confusing error. */
       if (/^\s*</.test(text) && /<!DOCTYPE|<html/i.test(text)) {
+        logGasDiagnostic("warn", Object.assign({}, diag, { durationMs: Date.now() - startedAt, error: "HTML" }));
         throw makeCodedError(
-          "Apps Script returned a transient HTML error page; retrying",
+          "Apps Script returned an unexpected HTML page; confirm the Web App is deployed with access 'Anyone'.",
           "HTML"
         );
       }
+
       let parsed;
       try {
         parsed = JSON.parse(text);
       } catch {
+        logGasDiagnostic("warn", Object.assign({}, diag, { durationMs: Date.now() - startedAt, error: "NON_JSON" }));
         throw makeCodedError("Apps Script returned non-JSON; retrying", "NON_JSON");
       }
-      return unwrapGas(parsed);
+
+      try {
+        const result = unwrapGas(parsed);
+        logGasDiagnostic("info", diag);
+        return result;
+      } catch (apiError) {
+        logGasDiagnostic("warn", Object.assign({}, diag, {
+          durationMs: Date.now() - startedAt,
+          error: (apiError && apiError.code) || "API",
+        }));
+        throw apiError;
+      }
+    };
+
+    const attempt = async () => {
+      const method = body ? "POST" : "GET";
+      let directError = null;
+      try {
+        return await executeTransport("direct", method);
+      } catch (error) {
+        directError = error;
+      }
+      if (!isTransportFallbackError(directError)) throw directError;
+
+      try {
+        return await executeTransport("proxy", method);
+      } catch (proxyError) {
+        if (!isTransportFallbackError(proxyError)) throw proxyError;
+        const directCode = (directError && directError.code) || "NETWORK";
+        const proxyCode = (proxyError && proxyError.code) || "NETWORK";
+        /* If the relay is simply absent (static host without /api/gas), keep
+           the direct failure code so the UI explains the real cause. */
+        const finalCode =
+          proxyCode === "HTTP_404" && directCode !== "HTTP_404"
+            ? directCode
+            : directCode === "NETWORK" || proxyCode === "NETWORK"
+              ? (directCode === "TIMEOUT" ? "TIMEOUT" : "NETWORK")
+              : proxyCode || directCode;
+        const detailFromFailure = (failure, code) => {
+          if (!failure || !failure.message || code === "NETWORK") return "";
+          return String(failure.message).trim();
+        };
+        const detailMessage =
+          detailFromFailure(proxyError, proxyCode) ||
+          detailFromFailure(directError, directCode);
+        const combined = makeCodedError(
+          detailMessage && finalCode !== "NETWORK"
+            ? detailMessage
+            : "Could not reach the Apps Script backend (direct: " +
+              directCode +
+              ", relay: " +
+              proxyCode +
+              ").",
+          finalCode
+        );
+        combined.cause = proxyError;
+        if (finalCode === "NETWORK" || finalCode === "TIMEOUT") combined.noRetry = true;
+        logGasDiagnostic("error", {
+          action,
+          transport: "direct+proxy",
+          method,
+          status: null,
+          finalUrl: "",
+          responseType: "",
+          contentType: "",
+          durationMs: null,
+          error: finalCode + " (direct " + directCode + ", relay " + proxyCode + ")",
+        });
+        throw combined;
+      }
     };
 
     try {
@@ -592,6 +842,19 @@
 
   const ADMIN_SESSION_KEY = "adminLoggedIn";
   const SESSION_DETAIL_KEY = "lurei_gas_admin_session";
+  const ADMIN_PREVIEW_STORAGE_KEY = "isAdminLoggedIn";
+
+  const clearAdminSessionState = () => {
+    try {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+      sessionStorage.removeItem(SESSION_DETAIL_KEY);
+      sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    } catch {}
+    try {
+      localStorage.removeItem(ADMIN_PREVIEW_STORAGE_KEY);
+    } catch {}
+    writeAdminToken("");
+  };
 
   const gasBackend = {
     isConfigured: () => gasConfigured(),
@@ -618,17 +881,12 @@
     },
     getToken: () => readAdminToken(),
     clearSession: () => {
-      try {
-        sessionStorage.removeItem(ADMIN_SESSION_KEY);
-        sessionStorage.removeItem(SESSION_DETAIL_KEY);
-        sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-      } catch {}
-      writeAdminToken("");
+      clearAdminSessionState();
     },
 
     /* Public signIn call: verifies ADMIN_EMAIL/ADMIN_PASSWORD server-side and
-       requires the server to return its runtime ADMIN_API_KEY token. Only
-       after a token arrives do we raise the admin flag + session detail. */
+       requires the server to return its short-lived signed runtime token.
+       Only after a token arrives do we raise the admin flag + session detail. */
     signIn: async (email, password) => {
       if (!gasConfigured()) {
         throw makeCodedError("APPS_SCRIPT_URL is not configured.", "CONFIG");
@@ -637,11 +895,7 @@
       try {
         data = await gasRequest("signIn", { email, password });
       } catch (error) {
-        try {
-          writeAdminToken("");
-          sessionStorage.removeItem(ADMIN_SESSION_KEY);
-          sessionStorage.removeItem(SESSION_DETAIL_KEY);
-        } catch {}
+        clearAdminSessionState();
         throw makeCodedError(
           normalizeErrorMessage(error, "Invalid Admin Email or Password."),
           (error && error.code) || "AUTH"
@@ -651,6 +905,7 @@
       const token =
         session && typeof session.token === "string" ? session.token.trim() : "";
       if (!token) {
+        clearAdminSessionState();
         throw makeCodedError("Admin sign-in did not return a server token.", "AUTH");
       }
       const detail = {
@@ -667,11 +922,7 @@
           sessionStorage.getItem(ADMIN_SESSION_KEY) === "true";
       } catch {}
       if (!stored) {
-        try {
-          sessionStorage.removeItem(ADMIN_SESSION_KEY);
-          sessionStorage.removeItem(SESSION_DETAIL_KEY);
-          sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-        } catch {}
+        clearAdminSessionState();
         throw makeCodedError(
           "Admin session could not be saved in this browser. Allow site storage and try again.",
           "STORAGE"
@@ -692,13 +943,11 @@
     describeAuthError: (error) => authErrorMessage(error),
 
     /* Shopper checkout — public by design, so this sends no api key.
-       Tries a confirmed CORS-simple POST first (text/plain + no-store +
-       ?_t buster, no preflight), so the Sheet append can be verified. If the
-       browser still blocks it, falls back to the fire-and-forget no-cors
-       send: the response is opaque then, so delivery can't be confirmed and
-       the body is never parsed. Either way the order is already safe in
-       localStorage (which wakes the dashboard via its storage listener) and
-       the dashboard's focus/visibility re-sync picks up the Sheet row. */
+       Uses the same readable transport chain as admin calls: CORS-simple
+       direct POST (text/plain;charset=utf-8 + redirect follow + no-store +
+       ?_t buster), then the same-origin /api/gas relay if the browser blocks
+       the direct response. No opaque no-cors fake-success path is used: the
+       Sheet append is only reported ok when its JSON response was read. */
     insertOrder: async (order) => {
       if (!gasConfigured()) {
         return { skipped: true, reason: "not-configured" };
@@ -749,43 +998,8 @@
         payment: record.payment,
         paymentMethod: record.paymentMethod,
       };
-      const bust = (url) => {
-        try {
-          const u = new URL(url, window.location.href);
-          u.searchParams.set("_t", String(Date.now()));
-          return u.toString();
-        } catch {
-          const sep = url.indexOf("?") === -1 ? "?" : "&";
-          return url + sep + "_t=" + Date.now();
-        }
-      };
-      /* Confirmed path first: CORS-simple (text/plain, no preflight). */
-      try {
-        const confirmed = await gasRequest("insertOrder", payload);
-        return { ok: true, confirmed: true, response: confirmed };
-      } catch (confirmedError) {
-        const code = (confirmedError && confirmedError.code) || "";
-        /* Only a genuine network/timeout failure is a fallback candidate.
-           An HTTP / API / HTML / empty response means the server answered and
-           refused, so silently retrying opaque would hide a real error. */
-        if (code !== "NETWORK" && code !== "TIMEOUT") throw confirmedError;
-        try {
-          await fetchWithTimeout(
-            bust(gasEndpoint("insertOrder")),
-            {
-              method: "POST",
-              mode: "no-cors",
-              headers: { "Content-Type": "text/plain" },
-              body: JSON.stringify(payload),
-            },
-            CONFIG.REQUEST_TIMEOUT_MS,
-            "Order service"
-          );
-        } catch (fallbackError) {
-          throw confirmedError;
-        }
-        return { ok: true, unconfirmed: true };
-      }
+      const confirmed = await gasRequest("insertOrder", payload);
+      return { ok: true, confirmed: true, response: confirmed };
     },
 
     /** Public: this is the catalogue the storefront renders from. */
@@ -832,6 +1046,8 @@
     },
 
     getAppsScriptUrl: () => String(CONFIG.APPS_SCRIPT_URL || "").trim(),
+    getProxyUrl: () => gasProxyEndpoint("products", false),
+    request: (action, body, withKey) => gasRequest(action, body, withKey),
 
     /* Called with the whole order record, not an id — the dashboard assembles
        it from the row. Filing means an upsert onto the completed log keyed by
@@ -956,44 +1172,12 @@
 
     const syncOrderStatus = (orderId, status) => {
       const next = normalize(status);
-      const payload = { action: "updateOrderStatus", orderId, status: next };
-      const token = readAdminToken();
-      if (!token) return Promise.reject(new Error("Admin sign-in required."));
+      if (!readAdminToken()) return Promise.reject(new Error("Admin sign-in required."));
       if (gasBackend && typeof gasBackend.updateOrderStatus === "function") {
         return gasBackend.updateOrderStatus(orderId, next);
       }
-      const url = endpoint();
-      if (!url) return Promise.reject(new Error("APPS_SCRIPT_URL not configured"));
-      return fetchWithTimeout(
-        url,
-        {
-          method: "POST",
-          cache: "no-store",
-          headers: { "Content-Type": "text/plain", Accept: "application/json" },
-          body: JSON.stringify(Object.assign({}, payload, { apiKey: token })),
-        },
-        CONFIG.REQUEST_TIMEOUT_MS,
-        "Google Apps Script backend"
-      ).then((response) => {
-        if (!response.ok) {
-          throw makeCodedError(
-            `Google Apps Script responded with HTTP ${response.status}`,
-            "HTTP_" + response.status
-          );
-        }
-        return response.text().then((text) => {
-          if (!text || !text.trim()) {
-            throw makeCodedError("Google Apps Script returned an empty response.", "EMPTY");
-          }
-          let parsed;
-          try {
-            parsed = JSON.parse(text);
-          } catch {
-            throw makeCodedError("Google Apps Script returned non-JSON.", "NON_JSON");
-          }
-          return unwrapGas(parsed);
-        });
-      });
+      if (!endpoint()) return Promise.reject(new Error("APPS_SCRIPT_URL not configured"));
+      return gasRequest("updateOrderStatus", { orderId, status: next }, true);
     };
 
     return {
