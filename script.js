@@ -194,7 +194,16 @@
 /* Brevo v3 — welcome emails on newsletter signup (Transactional v3 API key) */
   const BREVO_CONFIG = {
     endpoint: "https://api.brevo.com/v3/smtp/email",
-    apiKey: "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",
+    /* Never embed an API key in client code. Operators inject it at runtime
+       via window.LUREI_BREVO_API_KEY (or leave it empty: SMS/newsletter
+       features fail closed instead of sending with a blank credential). */
+    get apiKey() {
+      try {
+        return String(window.LUREI_BREVO_API_KEY || "").trim();
+      } catch (error) {
+        return "";
+      }
+    },
   };
 
   /* Formspree — newsletter subscriber delivery straight to
@@ -578,6 +587,22 @@
     if (withKey && !runtimeToken) {
       throw new Error("Admin sign-in required.");
     }
+    /* One request key per logical call, reused by every transport attempt and
+       retry below. The server caches successful mutations under this key, so a
+       transient 5xx/retry can never apply the same delete/add/restore twice. */
+    const requestKey = (() => {
+      try {
+        if (window.crypto && typeof window.crypto.randomUUID === "function") {
+          return "rq-" + window.crypto.randomUUID();
+        }
+      } catch {}
+      return "rq-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10) +
+        Math.random().toString(36).slice(2, 10);
+    })();
+    const sendBody =
+      body && typeof body === "object" && !Array.isArray(body)
+        ? Object.assign({}, body, { requestKey: body.requestKey || requestKey })
+        : body;
     /* Zero-glitch sync: every request carries cache:'no-store' plus a
        ?_t=Date.now() buster (appended in gasEndpoint callers and here as a
        fallback), and transient Apps Script failures (script lock, quota HTML
@@ -653,7 +678,7 @@
 
       /* CORS-simple request: redirect:"follow", no custom preflight headers,
          text/plain;charset=utf-8 POST body so Apps Script can parse it. */
-      const options = body
+      const options = sendBody
         ? {
             method: "POST",
             cache: "no-store",
@@ -661,7 +686,7 @@
             credentials: "omit",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify(
-              withKey ? Object.assign({ apiKey: runtimeToken }, body) : body
+              withKey ? Object.assign({ apiKey: runtimeToken }, sendBody) : sendBody
             ),
           }
         : {
@@ -810,7 +835,7 @@
     };
 
     const attempt = async () => {
-      const method = body ? "POST" : "GET";
+      const method = sendBody ? "POST" : "GET";
       let directError = null;
       try {
         return await executeTransport("direct", method);
@@ -890,6 +915,25 @@
       localStorage.removeItem(ADMIN_PREVIEW_STORAGE_KEY);
     } catch {}
     writeAdminToken("");
+  };
+
+  const normalizeCatalogueMeta = (payload) => {
+    const meta = { deletedIds: [], tombstones: [], revision: 0, hasMeta: false };
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return meta;
+    if (Array.isArray(payload.deletedIds)) {
+      meta.deletedIds = payload.deletedIds
+        .map((id) => String(id === null || id === undefined ? "" : id).trim())
+        .filter(Boolean);
+      meta.hasMeta = true;
+    }
+    if (Array.isArray(payload.tombstones)) {
+      meta.tombstones = payload.tombstones;
+      meta.hasMeta = true;
+    }
+    if (payload.revision !== undefined && isFinite(Number(payload.revision))) {
+      meta.revision = Number(payload.revision);
+    }
+    return meta;
   };
 
   const gasBackend = {
@@ -1057,6 +1101,7 @@
         );
       }
       const rows = data.products;
+      const catalogueMeta = normalizeCatalogueMeta(data);
       return {
         products: rows,
         explicitEmpty: rows.length === 0,
@@ -1072,6 +1117,10 @@
               : rows.length,
           rejectedCount: Number(data.rejectedCount) || 0,
           skippedInactiveCount: Number(data.skippedInactiveCount) || 0,
+          skippedDeletedCount: Number(data.skippedDeletedCount) || 0,
+          deletedIds: catalogueMeta.deletedIds,
+          tombstones: catalogueMeta.tombstones,
+          revision: catalogueMeta.revision,
           rejectedSamples: Array.isArray(data.rejectedSamples)
             ? data.rejectedSamples.slice(0, 5)
             : [],
@@ -1096,29 +1145,74 @@
     /* Admin-only read: orders carry customer PII, so a runtime token is
        required and attached to the GET query by gasEndpoint(). Missing token
        fails fast before any network request is made. */
-    fetchOrders: async () => {
-      if (!gasConfigured()) return [];
+    fetchOrdersResult: async () => {
+      if (!gasConfigured()) {
+        return { orders: [], deletedIds: [], tombstones: [], revision: 0, hasMeta: false };
+      }
       if (!readAdminToken()) throw new Error("Admin sign-in required.");
       const unwrapped = await gasRequest("orders", null, true);
       /* The deployed Web App returns the order list as a bare JSON array of
-         sheet rows; local envelope builds answer { orders: [...] }. Accept
-         both, and surface an error payload instead of a silent blank table. */
-      if (Array.isArray(unwrapped)) return unwrapped;
+         sheet rows; local envelope builds answer { orders: [...], deletedIds,
+         tombstones, revision }. Accept both, and surface an error payload
+         instead of a silent blank table. */
+      if (Array.isArray(unwrapped)) {
+        return { orders: unwrapped, deletedIds: [], tombstones: [], revision: 0, hasMeta: false };
+      }
       if (unwrapped && unwrapped.error) throw new Error(String(unwrapped.error));
-      return Array.isArray(unwrapped.orders) ? unwrapped.orders : [];
+      const meta = normalizeCatalogueMeta(unwrapped);
+      return {
+        orders: Array.isArray(unwrapped && unwrapped.orders) ? unwrapped.orders : [],
+        deletedIds: meta.deletedIds,
+        tombstones: meta.tombstones,
+        revision: meta.revision,
+        hasMeta: meta.hasMeta,
+      };
+    },
+
+    fetchOrders: async () => {
+      const result = await gasBackend.fetchOrdersResult();
+      return Array.isArray(result.orders) ? result.orders : [];
     },
 
     /* Confirmed Monthly Report log, read from the server-side "Archived
        Orders" tab so every device sees the same filed sales. Accepts both the
        bare-array and enveloped shapes. */
-    fetchCompletedOrders: async () => {
-      if (!gasConfigured()) return [];
+    fetchCompletedOrdersResult: async () => {
+      if (!gasConfigured()) {
+        return { orders: [], archivedOrders: [], deletedIds: [], tombstones: [], revision: 0, hasMeta: false };
+      }
       if (!readAdminToken()) throw new Error("Admin sign-in required.");
       const unwrapped = await gasRequest("listArchivedOrders", null, true);
-      if (Array.isArray(unwrapped)) return unwrapped;
+      if (Array.isArray(unwrapped)) {
+        return {
+          orders: unwrapped,
+          archivedOrders: unwrapped,
+          deletedIds: [],
+          tombstones: [],
+          revision: 0,
+          hasMeta: false,
+        };
+      }
       if (unwrapped && unwrapped.error) throw new Error(String(unwrapped.error));
-      if (unwrapped && Array.isArray(unwrapped.archivedOrders)) return unwrapped.archivedOrders;
-      return Array.isArray(unwrapped && unwrapped.orders) ? unwrapped.orders : [];
+      const meta = normalizeCatalogueMeta(unwrapped);
+      const rows = Array.isArray(unwrapped && unwrapped.archivedOrders)
+        ? unwrapped.archivedOrders
+        : Array.isArray(unwrapped && unwrapped.orders)
+          ? unwrapped.orders
+          : [];
+      return {
+        orders: rows,
+        archivedOrders: rows,
+        deletedIds: meta.deletedIds,
+        tombstones: meta.tombstones,
+        revision: meta.revision,
+        hasMeta: meta.hasMeta,
+      };
+    },
+
+    fetchCompletedOrders: async () => {
+      const result = await gasBackend.fetchCompletedOrdersResult();
+      return Array.isArray(result.orders) ? result.orders : [];
     },
 
     updateOrder: (orderId, status) =>
@@ -1238,6 +1332,9 @@
     verifyProduct: (id) => gasRequest("verifyProduct", { id }, true),
     restoreProductBackup: (snapshotId) =>
       gasRequest("restoreProductBackup", { snapshotId }, true),
+    /* Direct restore: atomically upserts the verified product payload into the
+       live Products sheet and clears its tombstone. */
+    restoreProduct: (product) => gasRequest("restoreProduct", { product }, true),
   };
 
   /* Assigned before the catalogue store below, which captures this reference
@@ -4503,8 +4600,19 @@
     });
   };
 
+  /* Monotonic counter for local catalogue mutations. Every live-server load
+     captures this before its request and discards any response (rows AND
+     tombstones) that arrives after a newer local mutation, so a slow in-flight
+     poll can never resurrect or delete something the owner just changed. */
+  var catalogueMutationGeneration = 0;
+  var bumpCatalogueMutationGeneration = function () {
+    catalogueMutationGeneration += 1;
+    return catalogueMutationGeneration;
+  };
+
   var commit = function (store) {
     writeStore(store);
+    bumpCatalogueMutationGeneration();
     notify();
     return true;
   };
@@ -4949,6 +5057,17 @@
       return { skipped: true, productId: productId };
     }
     var payload = buildServerProductPayload(current);
+    if (entry.action === "restore") {
+      /* Restore is its own admin mutation: it atomically re-upserts the live
+         Products row and clears that id's server tombstone. It must never
+         fall back to addProduct/updateProduct (those reject tombstoned ids). */
+      if (typeof backend.restoreProduct !== "function") {
+        throw new Error("Live server does not support restoreProduct.");
+      }
+      await backend.restoreProduct(payload);
+      var restoredLive = await verifyLiveProductMatches(current, payload);
+      return { product: restoredLive, productId: productId };
+    }
     if (entry.action === "add") {
       if (typeof backend.addProduct !== "function") throw new Error("Live server does not support addProduct.");
       await backend.addProduct(payload);
@@ -5097,6 +5216,122 @@
     return clean;
   };
 
+  /* Extract product tombstone ids from either the catalogue meta envelope
+     (deletedIds / tombstones) or a bare id list. Order tombstones are ignored
+     here; product ids are trimmed to match the store's key form. */
+  var serverDeletedIdList = function (metaOrIds) {
+    var out = [];
+    var seen = {};
+    var add = function (value) {
+      var key = String(value === null || value === undefined ? "" : value).trim();
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      out.push(key);
+    };
+    if (Array.isArray(metaOrIds)) {
+      metaOrIds.forEach(add);
+      return out;
+    }
+    if (!metaOrIds || typeof metaOrIds !== "object") return out;
+    if (Array.isArray(metaOrIds.deletedIds)) metaOrIds.deletedIds.forEach(add);
+    if (Array.isArray(metaOrIds.tombstones)) {
+      metaOrIds.tombstones.forEach(function (entry) {
+        if (typeof entry === "string" || typeof entry === "number") {
+          add(entry);
+          return;
+        }
+        if (!entry || typeof entry !== "object") return;
+        var type = String(entry.type || "").trim().toLowerCase();
+        if (type && type !== "product" && type !== "products") return;
+        add(
+          entry.recordId !== undefined ? entry.recordId :
+            entry.id !== undefined ? entry.id :
+              entry.productId !== undefined ? entry.productId :
+                entry.product_id
+        );
+      });
+    }
+    return out;
+  };
+
+  /* Applies server-authoritative product tombstones to the local catalogue.
+     A product deleted on the live server (from another device or another tab)
+     is backed up into Storage Vault FIRST, moved to the Recycle Bin, removed
+     from the active store, and added to `removed` so defaults / cached rows /
+     Sheets refreshes can never resurrect it. Ids with a pending local `restore`
+     or `add` queue entry are left untouched because that local mutation is
+     newer than the server response being applied. */
+  var applyServerTombstones = function (metaOrIds) {
+    var ids = serverDeletedIdList(metaOrIds);
+    if (!ids.length) return { removed: [], skipped: [] };
+    var pendingActionById = {};
+    readSyncQueue().forEach(function (entry) {
+      var id = String(entry.productId === null || entry.productId === undefined ? "" : entry.productId).trim();
+      if (!id) return;
+      pendingActionById[id] = String(entry.action || "").trim().toLowerCase();
+    });
+    var next = readStore();
+    var applied = [];
+    var skipped = [];
+    var dirty = false;
+    ids.forEach(function (id) {
+      var pendingAction = pendingActionById[id] || "";
+      if (pendingAction === "restore" || pendingAction === "add") {
+        skipped.push(id);
+        return;
+      }
+      var alreadyRemoved = next.removed.indexOf(id) !== -1;
+      if (alreadyRemoved) {
+        /* The server repeats every tombstone on each poll. Do not snapshot
+           the same deleted piece again on every refresh; just make sure a
+           lingering active copy is gone and report the id so the caller can
+           prune its in-memory defaults. */
+        var lingering = next.products.some(function (product) {
+          return String(product.id) === id;
+        });
+        if (lingering) {
+          next.products = next.products.filter(function (product) {
+            return String(product.id) !== id;
+          });
+          dirty = true;
+        }
+        applied.push(id);
+        return;
+      }
+      var victim = findProductForSync(id);
+      if (!victim) {
+        victim = next.products.filter(function (product) {
+          return String(product.id) === id;
+        })[0] || null;
+      }
+      if (victim) {
+        try {
+          recordLocalBackupSnapshot(victim, "server-tombstone", {
+            source: "server-sync",
+            productId: id,
+          });
+        } catch (backupError) {
+          /* The recycle-bin copy below is itself a durable backup; a quota
+             failure must not leave a server-deleted row visible. */
+        }
+        next.products = next.products.filter(function (product) {
+          return String(product.id) !== id;
+        });
+        addToRecycleBin({
+          id: id,
+          product: victim,
+          deletedAt: new Date().toISOString(),
+          origin: "server-sync",
+        });
+      }
+      next.removed.push(id);
+      applied.push(id);
+      dirty = true;
+    });
+    if (dirty) commit(next);
+    return { removed: applied, skipped: skipped };
+  };
+
   var applyRestoreWithLiveVerification = async function (product, snapshot) {
     var clean = sanitize(product);
     if (!clean || !isUsable(clean)) {
@@ -5108,7 +5343,7 @@
       restoredFrom: snapshot && snapshot.snapshotId ? snapshot.snapshotId : "",
     });
     var restored = storeLocalRestoredProduct(clean, { snapshotId: snapshot ? snapshot.snapshotId : "" });
-    var entry = queuePendingSync(key, "update", backup.snapshotId);
+    var entry = queuePendingSync(key, "restore", backup.snapshotId);
     var syncResult = await reconcilePendingCatalogue();
     if (syncResult && syncResult.ok) {
       return { ok: true, synced: true, pending: 0, product: restored, snapshotId: backup.snapshotId };
@@ -5432,7 +5667,7 @@
 
       removeFromRecycleBin([key]);
       commit(next);
-      queuePendingSync(key, "update", snapshot.snapshotId);
+      queuePendingSync(key, "restore", snapshot.snapshotId);
       schedulePendingSync();
       return true;
     },
@@ -5632,6 +5867,10 @@
     syncNow: function () {
       return reconcilePendingCatalogue();
     },
+    applyServerTombstones: applyServerTombstones,
+    mutationGeneration: function () {
+      return catalogueMutationGeneration;
+    },
     verifyLiveProduct: async function (id) {
       var backend = requireLiveBackend();
       if (typeof backend.verifyProduct !== "function") {
@@ -5784,6 +6023,8 @@
     syncStatus: function () { return store.syncStatus(); },
     pendingSync: function () { return store.pendingSync(); },
     syncNow: function () { return store.syncNow(); },
+    applyServerTombstones: function (meta) { return store.applyServerTombstones(meta); },
+    mutationGeneration: function () { return store.mutationGeneration(); },
     verifyLiveProduct: function (id) { return store.verifyLiveProduct(id); },
     buildServerProductPayload: buildServerProductPayload,
     adminNewProducts: function () {
@@ -6994,13 +7235,28 @@
     window.location.replace("admin-dashboard.html");
   };
 
+  var editSyncRetrying = false;
   var retryPendingSyncFromEditor = async function () {
+    if (editSyncRetrying) return { ok: false, skipped: true, error: "Sync retry already in progress." };
+    editSyncRetrying = true;
+    var retryBtn = document.querySelector("[data-lurei-retry-sync]");
+    if (retryBtn) {
+      retryBtn.disabled = true;
+      retryBtn.textContent = "RETRYING...";
+    }
     renderEditSyncStatus({ state: "syncing", pending: store.pendingSync().length });
     var result = null;
     try {
       result = await store.syncNow();
     } catch (error) {
       result = { ok: false, error: String((error && error.message) || error) };
+    } finally {
+      editSyncRetrying = false;
+      var resetBtn = document.querySelector("[data-lurei-retry-sync]");
+      if (resetBtn) {
+        resetBtn.disabled = false;
+        resetBtn.textContent = "RETRY SYNC";
+      }
     }
     if (result && result.ok) {
       announce("Live catalogue sync verified on the server.");
@@ -7208,11 +7464,15 @@
         "DELETE PRODUCT PERMANENTLY" +
       "</button>";
 
+    var inlineBusy = false;
+    var saveButton = wrap.querySelector("[data-lurei-save]");
+
     /* Bound to the SAVE click and to Enter, so it takes the event defensively: the
        button is type="button" today, but if this markup ever sits inside a form
        the default submit would navigate the page out from under the save. */
     var save = function (event) {
       if (event && typeof event.preventDefault === "function") event.preventDefault();
+      if (inlineBusy) return;
 
       var title = wrap.querySelector("[data-lurei-name]").value.trim();
       var price = Number(wrap.querySelector("[data-lurei-price]").value);
@@ -7243,6 +7503,12 @@
       if (!(price > 0)) {
         flashError(wrap, "Enter a price above 0 AED.");
         return;
+      }
+
+      inlineBusy = true;
+      if (saveButton) {
+        saveButton.disabled = true;
+        saveButton.textContent = "SAVING...";
       }
 
 /* One write closes the loop: store.update() persists to localStorage and
@@ -7276,6 +7542,11 @@
           announce('"' + title + '" saved locally — syncing to the live server.');
         } catch (error) {
           editingId = product.id;
+          inlineBusy = false;
+          if (saveButton) {
+            saveButton.disabled = false;
+            saveButton.textContent = "SAVE";
+          }
           flashError(wrap, error.message);
         }
     };
@@ -7289,17 +7560,23 @@
     wrap.querySelector("[data-lurei-save]").addEventListener("click", save);
     wrap.querySelector("[data-lurei-cancel]").addEventListener("click", closeInline);
 
-    wrap.querySelector("[data-lurei-delete]").addEventListener("click", function () {
+    wrap.querySelector("[data-lurei-delete]").addEventListener("click", function (clickEvent) {
+      var deleteButton = clickEvent.currentTarget;
+      if (inlineBusy || (deleteButton && deleteButton.disabled)) return;
       if (!window.confirm(
         'Move "' + product.title + '" to the Recycle Bin?\n\n' +
         "It leaves the storefront immediately, but its full record stays in lurei_recycle_bin until you permanently delete it from the Admin Dashboard."
       )) {
         return;
       }
+      inlineBusy = true;
+      if (deleteButton) deleteButton.disabled = true;
       try {
         store.remove(product.id);
         announce('"' + product.title + '" moved to the Recycle Bin — syncing removal to the live server.');
       } catch (error) {
+        inlineBusy = false;
+        if (deleteButton) deleteButton.disabled = false;
         flashError(wrap, error.message);
       }
     });
@@ -7321,6 +7598,7 @@
   /* ---------------- Add-product modal ---------------- */
 
   var modal = null;
+  var modalSubmitting = false;
 
   /* Datalist suggestions for the category combo (fixed + created customs),
      HTML-escaped with this scope's own escapeHTML. */
@@ -7459,8 +7737,11 @@
 
   var closeModal = function () {
     if (!modal) return;
+    modalSubmitting = false;
     modal.hidden = true;
     document.body.classList.remove("lurei-modal-open");
+    var submitBtn = modal.querySelector('[type="submit"]');
+    if (submitBtn) submitBtn.disabled = false;
     var form = modal.querySelector("form");
     if (form) form.reset();
     pendingImages = [];
@@ -7838,6 +8119,7 @@
 var onGridClick = function (event) {
     var action = event.target.closest("[data-lurei-action]");
     if (!action) return;
+    if (action.disabled || action.getAttribute("aria-busy") === "true") return;
 
     var id = action.getAttribute("data-id");
     var product = byId(id);
@@ -7875,11 +8157,15 @@ var onGridClick = function (event) {
       var restore = typeof product.stock === "number" && product.stock > 0
         ? product.stock
         : lastKnownStock[product.id] || DEFAULT_RESTOCK;
+      action.disabled = true;
+      action.setAttribute("aria-busy", "true");
       try {
         store.setStock(product.id, restore, false);
         lastKnownStock[product.id] = restore;
         announce('"' + product.title + '" is back in stock (' + restore + " left) — syncing to the live server.");
       } catch (error) {
+        action.disabled = false;
+        action.removeAttribute("aria-busy");
         announce(error.message);
       }
       return;
@@ -7889,6 +8175,8 @@ var onGridClick = function (event) {
       return;
     }
 
+    action.disabled = true;
+    action.setAttribute("aria-busy", "true");
     try {
       if (typeof product.stock === "number" && product.stock > 0) {
         lastKnownStock[product.id] = product.stock;
@@ -7896,12 +8184,15 @@ var onGridClick = function (event) {
       store.setStock(product.id, 0, true);
       announce('"' + product.title + '" marked out of stock — syncing to the live server.');
     } catch (error) {
+      action.disabled = false;
+      action.removeAttribute("aria-busy");
       announce(error.message);
     }
   };
 
   var onModalSubmit = function (event) {
     event.preventDefault();
+    if (modalSubmitting) return;
 
     var errorHost = modal.querySelector("[data-lurei-error]");
     errorHost.hidden = true;
@@ -7924,6 +8215,9 @@ var onGridClick = function (event) {
       return;
     }
 
+    var submitBtn = modal.querySelector('[type="submit"]');
+    modalSubmitting = true;
+    if (submitBtn) submitBtn.disabled = true;
     try {
       var payload = {
         title: title,
@@ -7960,6 +8254,9 @@ var onGridClick = function (event) {
       closeModal();
       announce('"' + created.title + '" saved to the backup vault — syncing to the live storefront.');
     } catch (error) {
+      modalSubmitting = false;
+      if (submitBtn) submitBtn.disabled = false;
+      if (editingTarget) modalTargetId = editingTarget.id;
       errorHost.textContent = error.message;
       errorHost.hidden = false;
     }
@@ -8515,7 +8812,7 @@ var onGridClick = function (event) {
   const sendSmsAlert = (content) => {
     try {
       const endpoint = CONFIG.SMS_WEBHOOK_URL.trim();
-      if (!endpoint) return Promise.resolve();
+      if (!endpoint || !BREVO_CONFIG.apiKey) return Promise.resolve();
       return fetchWithTimeout(
         endpoint,
         {
@@ -12272,10 +12569,44 @@ Thank you!`;
       if (liveLoadInFlight) return liveLoadInFlight;
       liveLoadInFlight = (async () => {
         try {
+          const fetchGeneration =
+            catalogueStore && typeof catalogueStore.mutationGeneration === "function"
+              ? catalogueStore.mutationGeneration()
+              : 0;
           const result = await fetchFromSheets();
           const live = Array.isArray(result.products) ? result.products : [];
           const meta = result.meta || {};
+          /* A local add/edit/delete/restore that happened while this request
+             was in flight makes the response stale: discard it rather than
+             re-merging deleted rows or re-applying old tombstones. */
+          const currentGeneration =
+            catalogueStore && typeof catalogueStore.mutationGeneration === "function"
+              ? catalogueStore.mutationGeneration()
+              : 0;
+          if (currentGeneration !== fetchGeneration) {
+            dismissCatalogueLoadBanner();
+            window.LureiDebug.log(
+              "Discarding stale live catalogue response (local catalogue changed during fetch)."
+            );
+            return { ok: true, stale: true, count: live.length, meta: meta };
+          }
+          let tombstoneResult = { removed: [], skipped: [] };
+          if (catalogueStore && typeof catalogueStore.applyServerTombstones === "function") {
+            tombstoneResult = catalogueStore.applyServerTombstones(meta) || tombstoneResult;
+          }
+          if (tombstoneResult.removed && tombstoneResult.removed.length) {
+            const deletedLookup = {};
+            tombstoneResult.removed.forEach((id) => {
+              deletedLookup[String(id)] = true;
+            });
+            currentDefaults = currentDefaults.filter(
+              (product) => !deletedLookup[String(product && product.id)]
+            );
+          }
           if (result.explicitEmpty) {
+            if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
+              catalogueStore.setDefaults(currentDefaults);
+            }
             /* Verified empty Products sheet: keep the last verified local
                catalogue, clear any stale failure banner, no error toast. */
             dismissCatalogueLoadBanner();
@@ -12473,6 +12804,10 @@ Thank you!`;
                 });
               }
             });
+        } else if (!BREVO_CONFIG.apiKey) {
+          sendPromise = Promise.reject(
+            new Error("Newsletter service is not configured (missing window.LUREI_BREVO_API_KEY).")
+          );
         } else {
           /* Brevo fallback — welcome email while FORMSPREE_FORM_ID is unset. */
           const displayName = nameValue || "Valued Customer";

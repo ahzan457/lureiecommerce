@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
-  <title>Admin Dashboard â€” LUREÍ Dubai</title>
+  <title>Admin Dashboard — LUREÍ Dubai</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -2411,10 +2411,10 @@
 
         return {
           orderId,
-          customerName: String(order.customerName || "â€”"),
-          phone: String(order.phone || contact || "â€”"),
+          customerName: String(order.customerName || "—"),
+          phone: String(order.phone || contact || "—"),
           email: String(order.email || ""),
-          address: String(order.address || "â€”"),
+          address: String(order.address || "—"),
           payment: String(order.payment || "Payment not recorded"),
           paymentMethod: normalizePaymentMethod(order),
           paymentStatus: normalizePaymentStatus(order),
@@ -2488,11 +2488,91 @@
         });
       };
 
+      const normalizeOrderKey = (value) =>
+        String(value === undefined || value === null ? "" : value).trim();
+
+      /* Server-confirmed tombstones for live orders and confirmed-log entries.
+         Once an ID is deleted it is dropped from server responses, local cache
+         merges and pending retries, so a stale poll or localStorage copy can
+         never resurrect it. Optimistic deletes add the ID before the network
+         round trip and roll back the set only if the server refuses. */
+      const serverDeletedOrderIds = new Set();
+      const serverDeletedArchivedIds = new Set();
+
+      /* Monotonic mutation generations: every optimistic order/log edit bumps
+         its counter, and in-flight loads discard responses captured before the
+         change instead of overwriting newer local state. */
+      let ordersMutationGeneration = 0;
+      let archivedMutationGeneration = 0;
+      const bumpOrdersMutationGeneration = () => {
+        ordersMutationGeneration += 1;
+        return ordersMutationGeneration;
+      };
+      const bumpArchivedMutationGeneration = () => {
+        archivedMutationGeneration += 1;
+        return archivedMutationGeneration;
+      };
+
+      const deletedIdsFromResult = (result, expectedType) => {
+        const out = [];
+        const seen = new Set();
+        const add = (value) => {
+          const key = normalizeOrderKey(value);
+          if (!key || seen.has(key)) return;
+          seen.add(key);
+          out.push(key);
+        };
+        if (!result || typeof result !== "object" || Array.isArray(result)) return out;
+        if (Array.isArray(result.deletedIds)) result.deletedIds.forEach(add);
+        if (Array.isArray(result.tombstones)) {
+          const wanted = String(expectedType || "").trim().toLowerCase();
+          result.tombstones.forEach((entry) => {
+            if (typeof entry === "string" || typeof entry === "number") {
+              add(entry);
+              return;
+            }
+            if (!entry || typeof entry !== "object") return;
+            const type = String(entry.type || "").trim().toLowerCase();
+            if (wanted && type && type !== wanted && type !== wanted + "s") return;
+            add(entry.recordId || entry.id || entry.orderId || entry.order_id);
+          });
+        }
+        return out;
+      };
+
+      const scrubLocalOrdersByIds = (ids) => {
+        const wanted = new Set(
+          (Array.isArray(ids) ? ids : [ids]).map(normalizeOrderKey).filter(Boolean)
+        );
+        if (!wanted.size) return;
+        try {
+          const raw = localStorage.getItem(ORDERS_STORAGE_KEY);
+          if (!raw) return;
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return;
+          const kept = parsed.filter(
+            (entry) =>
+              !wanted.has(
+                normalizeOrderKey(entry && (entry.orderId || entry.order_id || entry.orderID))
+              )
+          );
+          if (kept.length === parsed.length) return;
+          localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(kept));
+        } catch {}
+      };
+
       const readLocalOrders = () => {
         try {
           const parsed = JSON.parse(localStorage.getItem(ORDERS_STORAGE_KEY) || "[]");
           if (!Array.isArray(parsed)) return [];
-          return parsed.map(normalizeOrder).filter(Boolean);
+          return parsed
+            .map(normalizeOrder)
+            .filter(Boolean)
+            .filter(
+              (order) =>
+                !backendReady ||
+                !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
+            );
         } catch {
           return [];
         }
@@ -2504,6 +2584,7 @@
       let lastLoadFailed = false;
       let ordersLoading = false;
       let hasLoadedOrders = !backendReady;
+      let ordersReloadQueued = false;
 
       /* In backend mode the Sheet list is authoritative (oldest-first, row
          order preserved). Local orders still waiting on their insertOrder
@@ -2511,10 +2592,19 @@
          immediately, while stale synced local copies never resurrect a row
          that was deleted on the server. */
       const mergeLocalPendingOrders = (serverOrders) => {
-        const base = Array.isArray(serverOrders) ? serverOrders.slice() : [];
-        const seen = new Set(base.map((order) => String(order.orderId).trim()));
+        const base = (Array.isArray(serverOrders) ? serverOrders : []).filter(
+          (order) =>
+            !order ||
+            !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
+        );
+        const seen = new Set(base.map((order) => normalizeOrderKey(order.orderId)));
         const pending = readLocalOrders()
-          .filter((order) => order._syncPending === true && !seen.has(String(order.orderId).trim()))
+          .filter(
+            (order) =>
+              order._syncPending === true &&
+              !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId)) &&
+              !seen.has(normalizeOrderKey(order.orderId))
+          )
           .sort(
             (a, b) =>
               (Date.parse(a.createdAt) || 0) - (Date.parse(b.createdAt) || 0)
@@ -2539,7 +2629,12 @@
          Returns true when the write succeeded. */
       const persistOrdersLocally = (orders) => {
         try {
-          localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(orders));
+          const safe = (Array.isArray(orders) ? orders : []).filter(
+            (order) =>
+              !order ||
+              !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
+          );
+          localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(safe));
           return true;
         } catch (error) {
           console.warn("[Orders] could not cache orders locally:", error && error.message);
@@ -2549,7 +2644,7 @@
 
       /* ---------------- Zero-glitch sync helpers ----------------
          Production hardening: Apps Script lock waits, quota HTML pages and
-         429/5xx responses are transient â€” retry once after 1s instead of
+         429/5xx responses are transient — retry once after 1s instead of
          throwing UI errors. Writes are idempotent by Order ID, so the retry
          can never duplicate or misplace a row. */
       const isTransientSyncError = (error) => {
@@ -2583,7 +2678,7 @@
       const sleepSync = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
       /* Runs fn(); on a transient failure (Apps Script lock, timeout, quota
-         HTML page, 429/5xx) waits 1s and runs it once more â€” up to 2 attempts
+         HTML page, 429/5xx) waits 1s and runs it once more — up to 2 attempts
          total. Non-transient refusals (unauthorized) reject immediately so
          rollbacks still fire for real errors. A "No order with id" reply
          never reaches here as an error: the shared backend already maps it
@@ -2736,7 +2831,25 @@
         } catch {}
       };
 
+      const makeMutationRequestKey = (prefix) => {
+        try {
+          if (window.crypto && typeof window.crypto.randomUUID === "function") {
+            return "rq-" + window.crypto.randomUUID();
+          }
+        } catch {}
+        return (
+          "rq-" + String(prefix || "action") + "-" + Date.now() + "-" +
+          Math.random().toString(36).slice(2, 10) +
+          Math.random().toString(36).slice(2, 10)
+        );
+      };
+
       const postAdminActionDirect = async (endpoint, payload) => {
+        const action = String((payload && payload.action) || "");
+        const requestKey =
+          String((payload && payload.requestKey) || "").trim() ||
+          makeMutationRequestKey(action || "action");
+        const sendPayload = Object.assign({}, payload, { requestKey });
         const bust = (url) => {
           try {
             const u = new URL(url, window.location.href);
@@ -2754,8 +2867,8 @@
                 ? window.location.origin
                 : window.location.href;
             const proxy = new URL("/api/gas", base);
-            proxy.searchParams.set("action", payload.action || "");
-            if (payload.apiKey) proxy.searchParams.set("apiKey", payload.apiKey);
+            proxy.searchParams.set("action", action);
+            if (sendPayload.apiKey) proxy.searchParams.set("apiKey", sendPayload.apiKey);
             return proxy.toString();
           } catch {
             return "";
@@ -2767,7 +2880,7 @@
           redirect: "follow",
           credentials: "omit",
           headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(sendPayload),
         };
         const tryTransport = async (transport, url) => {
           let response = null;
@@ -2780,7 +2893,7 @@
             );
           } catch (networkError) {
             logDashboardTransport("warn", {
-              action: payload.action,
+              action,
               transport,
               status: null,
               finalUrl: url,
@@ -2793,7 +2906,7 @@
             throw networkError;
           }
           const diag = {
-            action: payload.action,
+            action,
             transport,
             status: response.status,
             finalUrl: response.url || url,
@@ -2841,8 +2954,23 @@
         }
       };
 
+      const fetchOrdersForDashboard = () => {
+        if (backend && typeof backend.fetchOrdersResult === "function") {
+          return withSyncRetry(() => backend.fetchOrdersResult());
+        }
+        return withSyncRetry(() => backend.fetchOrders()).then((rows) => ({
+          orders: Array.isArray(rows) ? rows : [],
+          deletedIds: [],
+          tombstones: [],
+          revision: 0,
+          hasMeta: false,
+        }));
+      };
+
       /* Guards the background pollers below: a slow Sheet response must never
-         stack overlapping loadOrders/loadArchivedOrders calls. */
+         stack overlapping loadOrders/loadArchivedOrders calls. A reload asked
+         for while one is in flight is queued and runs once it settles, so a
+         post-delete reconcile is never silently dropped. */
       let syncInFlight = false;
 
       /* Fetches the authoritative order list. Re-renders on success and
@@ -2856,14 +2984,38 @@
           if (!silent) hideToast();
           return Promise.resolve(true);
         }
-        if (syncInFlight) return Promise.resolve(false);
+        if (syncInFlight) {
+          ordersReloadQueued = true;
+          return Promise.resolve(false);
+        }
 
         syncInFlight = true;
         ordersLoading = true;
         renderAll();
-        return withSyncRetry(() => backend.fetchOrders())
-          .then((rows) => {
-            const list = Array.isArray(rows) ? rows.map(fromBackendRow).filter(Boolean) : [];
+        const loadGeneration = ordersMutationGeneration;
+        return fetchOrdersForDashboard()
+          .then((result) => {
+            if (ordersMutationGeneration !== loadGeneration) {
+              /* A newer optimistic mutation landed while this request was in
+                 flight: discard the old rows and re-fetch after it settles. */
+              ordersReloadQueued = true;
+              return false;
+            }
+            const rows = Array.isArray(result && result.orders)
+              ? result.orders
+              : Array.isArray(result)
+                ? result
+                : [];
+            const tombstoned = deletedIdsFromResult(result, "order");
+            tombstoned.forEach((id) => serverDeletedOrderIds.add(id));
+            if (tombstoned.length) scrubLocalOrdersByIds(tombstoned);
+            const list = rows
+              .map(fromBackendRow)
+              .filter(Boolean)
+              .filter(
+                (order) =>
+                  !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
+              );
             /* Sheet row order is oldest-first; renderOverview()/renderOrders()
                take the newest slice from the end. Never reverse here: the
                optimistic rollback helper (restoreAt) relies on oldest-first. */
@@ -2876,6 +3028,10 @@
             return true;
           })
           .catch((error) => {
+            if (ordersMutationGeneration !== loadGeneration) {
+              ordersReloadQueued = true;
+              return false;
+            }
             lastLoadFailed = true;
             hasLoadedOrders = true;
             console.warn("[Orders] could not load from Google Sheets:", error && error.message);
@@ -2900,6 +3056,10 @@
             syncInFlight = false;
             ordersLoading = false;
             renderAll();
+            if (ordersReloadQueued) {
+              ordersReloadQueued = false;
+              Promise.resolve().then(() => loadOrders({ silent: true }));
+            }
           });
       };
 
@@ -2995,7 +3155,7 @@
 
       const formatDate = (isoString) => {
         const date = parseOrderDate(isoString);
-        if (!date) return "â€”";
+        if (!date) return "—";
         return date.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
       };
 
@@ -3034,10 +3194,10 @@
         const label = formatDisplayDate(date);
         const daysAway = daysUntil(date);
 
-        if (daysAway < 0) return label + " Â· Overdue";
-        if (daysAway === 0) return label + " Â· Today";
-        if (daysAway === 1) return label + " Â· Tomorrow";
-        if (daysAway <= 3) return label + " Â· Soon";
+        if (daysAway < 0) return label + " · Overdue";
+        if (daysAway === 0) return label + " · Today";
+        if (daysAway === 1) return label + " · Tomorrow";
+        if (daysAway <= 3) return label + " · Soon";
         return label;
       };
 
@@ -3052,7 +3212,7 @@
 
       const itemsSummary = (order) => {
         const items = Array.isArray(order.items) ? order.items : [];
-        if (!items.length) return [{ title: "â€”", quantity: 1 }];
+        if (!items.length) return [{ title: "—", quantity: 1 }];
         return items.map((item) => ({
           title: item && item.title ? String(item.title) : "Untitled item",
           quantity: Number(item && item.quantity) || 1,
@@ -3135,16 +3295,16 @@
 
       /* The sheet writes a literal "N/A" where it has nothing, so cell text
          treats that (and blanks) as missing and falls back to the table's
-         existing "â€”" convention instead of printing raw "N/A". */
+         existing "—" convention instead of printing raw "N/A". */
       const cellText = (value, fallback) => {
         const text = String(value == null ? "" : value).trim();
-        if (!text || text.toLowerCase() === "n/a") return fallback === undefined ? "â€”" : fallback;
+        if (!text || text.toLowerCase() === "n/a") return fallback === undefined ? "—" : fallback;
         return text;
       };
       const visibleItems = (items) => {
         const list = Array.isArray(items) ? items : [];
         const shown = list.filter((item) => cellText(item && item.title, "") !== "");
-        return shown.length ? shown : [{ title: "â€”", quantity: 1 }];
+        return shown.length ? shown : [{ title: "—", quantity: 1 }];
       };
 
       /* ---------------- DOM refs ---------------- */
@@ -3232,8 +3392,8 @@
         toastTimer = setTimeout(() => toastEl.classList.remove("is-visible"), 3200);
       };
 
-      /* Dismisses any visible toast â€” e.g. a previous "could not reach the
-         order database" error â€” the moment fresh data renders, so a stale
+      /* Dismisses any visible toast — e.g. a previous "could not reach the
+         order database" error — the moment fresh data renders, so a stale
          error is never mistaken for the current state. */
       const hideToast = () => {
         clearTimeout(toastTimer);
@@ -3369,7 +3529,7 @@
          Resolves true when both halves are done, and false when either half was
          refused - nothing rejects, because both callers are UI buttons that have
          no useful way to handle a thrown error and an unhandled rejection would
-         leave the button stuck on "Savingâ€¦". When the removal fails the log entry
+         leave the button stuck on "Saving…". When the removal fails the log entry
          is rolled back, so revenue never claims a sale that is still sitting in
          the orders table. */
       const addOrderToReport = (orderId) => {
@@ -3402,8 +3562,11 @@
           /* The live list is whichever store the dashboard is actually
              rendering from (Google Sheets when the backend is configured,
              localStorage in a dev build), so the row is dropped from that
-             list here. */
+             list here. The optimistic tombstone keeps any in-flight poll or
+             local pending merge from re-adding the row mid-request. */
+          bumpOrdersMutationGeneration();
           if (backendReady) {
+            serverDeletedOrderIds.add(normalizeOrderKey(orderId));
             backendOrders = (backendOrders || []).filter((order) => order.orderId !== orderId);
           } else {
             writeOrders(readOrders().filter((order) => order.orderId !== orderId));
@@ -3434,7 +3597,10 @@
             }
             return withSyncRetry(() => backend.deleteOrder(target.orderId));
           })
-          .then(() => loadOrders({ silent: true }))
+          .then(() => {
+            if (backendReady) scrubLocalOrdersByIds([orderId]);
+            return loadOrders({ silent: true });
+          })
           .then(() => {
             if (archivePushSucceeded) clearDashboardError("report-pending");
             return true;
@@ -3445,7 +3611,11 @@
                written for it, so the two tables cannot disagree. Back at its own
                index, not appended: the list is oldest-first and a rollback must
                not shuffle the board around the row it is restoring. */
-            if (backendReady) backendOrders = restoreAt(backendOrders, target, index);
+            if (backendReady) {
+              serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
+              bumpOrdersMutationGeneration();
+              backendOrders = restoreAt(backendOrders, target, index);
+            }
             removeArchivedOrder(orderId);
             clearDashboardError("report-pending");
             const message =
@@ -3464,7 +3634,7 @@
          Multi-tab purge: the order leaves the in-memory list (backendOrders,
          the single allOrders source renderAll reads) and renderAll() repaints
          Overview recent orders, the Orders table AND the Monthly Report in one
-         pass â€” whichever tab the delete came from. The Sheet DELETE follows
+         pass — whichever tab the delete came from. The Sheet DELETE follows
          with one automatic 1s retry on lock/transient errors, then a silent
          re-fetch reconciles with the Sheet instead of trusting the optimistic
          removal. A real refusal rolls the row back into its exact slot.
@@ -3490,11 +3660,14 @@
 
         /* Instant optimistic deletion: the row leaves the in-memory allOrders
            source (backendOrders) and renderAll() repaints Orders, Overview
-           and Monthly Report DOM in the same tick â€” before the network. */
+           and Monthly Report DOM in the same tick — before the network. The
+           optimistic tombstone blocks stale polls from re-merging it. */
+        bumpOrdersMutationGeneration();
         if (backendReady) {
-          backendOrders = (backendOrders || []).filter((order) => String(order.orderId).trim() !== orderId);
+          serverDeletedOrderIds.add(normalizeOrderKey(orderId));
+          backendOrders = (backendOrders || []).filter((order) => normalizeOrderKey(order.orderId) !== normalizeOrderKey(orderId));
         } else {
-          writeOrders(readOrders().filter((order) => String(order.orderId).trim() !== orderId));
+          writeOrders(readOrders().filter((order) => normalizeOrderKey(order.orderId) !== normalizeOrderKey(orderId)));
         }
         renderAll();
 
@@ -3507,7 +3680,10 @@
           .deleteOrder(target.orderId))
           /* Re-fetched after the server confirms, so the board reconciles
              with the Sheet instead of trusting the optimistic removal. */
-          .then(() => loadOrders({ silent: true }))
+          .then(() => {
+            scrubLocalOrdersByIds([orderId]);
+            return loadOrders({ silent: true });
+          })
           .then(() => {
             showToast("Order deleted successfully");
             return true;
@@ -3515,9 +3691,12 @@
           .catch((error) => {
             console.warn("[Orders] delete failed:", error && error.message);
             if (isAuthFailure(error)) {
+              serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return false;
             }
+            serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
+            bumpOrdersMutationGeneration();
             backendOrders = restoreAt(backendOrders, target, index);
             const message =
               "Could not delete order " + orderId + ": " +
@@ -3632,7 +3811,9 @@
           return Promise.resolve(false);
         }
 
-        archivedOrders = archivedOrders.filter((entry) => String(entry.orderId).trim() !== orderId);
+        bumpArchivedMutationGeneration();
+        serverDeletedArchivedIds.add(normalizeOrderKey(orderId));
+        archivedOrders = archivedOrders.filter((entry) => normalizeOrderKey(entry.orderId) !== normalizeOrderKey(orderId));
         writeStoredArchive();
 
         /* renderAll(), not just renderReport(): confirmedOrders() is the source
@@ -3656,6 +3837,7 @@
           .catch((error) => {
             console.warn("[Monthly Report] log delete failed:", error && error.message);
             if (isAuthFailure(error)) {
+              serverDeletedArchivedIds.delete(normalizeOrderKey(orderId));
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return false;
             }
@@ -3663,8 +3845,10 @@
                is ordered newest-confirmation-first, and the sort puts the row
                back where it belongs without the months underneath it moving.
                Refusing the delete has to mean the money stays on the books. */
+            serverDeletedArchivedIds.delete(normalizeOrderKey(orderId));
+            bumpArchivedMutationGeneration();
             archivedOrders = archivedOrders
-              .filter((entry) => String(entry.orderId).trim() !== orderId)
+              .filter((entry) => normalizeOrderKey(entry.orderId) !== normalizeOrderKey(orderId))
               .concat([target]);
             sortArchivedOrders();
             writeStoredArchive();
@@ -3738,7 +3922,7 @@
               const email = String(order.email || "").trim().toLowerCase();
               if (email && email !== "n/a" && email.indexOf("@") !== -1) return "email:" + email;
               const name = String(order.customerName || "").trim().toLowerCase();
-              if (name && name !== "â€”" && name !== "n/a") return "name:" + name;
+              if (name && name !== "—" && name !== "n/a") return "name:" + name;
               return "";
             })
             .filter(Boolean)
@@ -3895,7 +4079,13 @@
         const token =
           backend && typeof backend.getToken === "function" ? backend.getToken() : "";
         if (!token) return Promise.reject(new Error("Admin sign-in required."));
-        const payload = { action: "updateOrderStatus", orderId, status, apiKey: token };
+        const payload = {
+          action: "updateOrderStatus",
+          orderId,
+          status,
+          apiKey: token,
+          requestKey: makeMutationRequestKey("order-status"),
+        };
         if (backendReady && backend) {
           if (typeof backend.updateOrderStatus === "function") {
             return withSyncRetry(() => backend.updateOrderStatus(orderId, status));
@@ -3948,6 +4138,7 @@
           orderId,
           paymentStatus,
           apiKey: token,
+          requestKey: makeMutationRequestKey("order-payment"),
         };
         if (backendReady && backend) {
           if (typeof backend.updateOrderPaymentStatus === "function") {
@@ -3992,6 +4183,7 @@
         const serverId = target._rowId || target.orderId || orderId;
 
         pendingPaymentOrders.add(orderId);
+        const paymentMutationGeneration = bumpOrdersMutationGeneration();
         target.paymentStatus = nextStatus;
         persistOrdersLocally(orders);
         paintPaymentBadge(button, nextCompleted);
@@ -4011,9 +4203,11 @@
           })
           .catch((error) => {
             pendingPaymentOrders.delete(orderId);
-            target.paymentStatus = previousStatus;
-            persistOrdersLocally(orders);
-            renderAll();
+            if (ordersMutationGeneration === paymentMutationGeneration) {
+              target.paymentStatus = previousStatus;
+              persistOrdersLocally(orders);
+              renderAll();
+            }
             console.warn("[Orders] payment status update failed:", error && error.message);
             if (isAuthFailure(error)) {
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
@@ -4048,6 +4242,7 @@
 
         /* Immediate UI update: repaint the badge before the network round-trip
            so the toggle feels instant. */
+        const statusMutationGeneration = bumpOrdersMutationGeneration();
         target.status = nextStatus;
         paintStatusBadge(button, nextDelivered);
         button.disabled = true;
@@ -4059,10 +4254,11 @@
         };
 
         const rollback = () => {
+          if (button.isConnected) button.disabled = false;
+          if (ordersMutationGeneration !== statusMutationGeneration) return;
           target.status = previousDelivered ? "Delivered" : "Pending";
           if (button.isConnected) {
             paintStatusBadge(button, previousDelivered);
-            button.disabled = false;
           }
           renderAll();
         };
@@ -4190,6 +4386,7 @@
 
         const serverId = target._rowId || target.orderId || orderId;
         pendingDeliveryOrders.add(orderId);
+        const deliveryMutationGeneration = bumpOrdersMutationGeneration();
 
         /* Optimistic update: repaint immediately, then persist to Sheets. */
         target.requestedDeliveryDate = nextDate;
@@ -4222,9 +4419,11 @@
           })
           .catch((error) => {
             pendingDeliveryOrders.delete(orderId);
-            target.requestedDeliveryDate = previousDate;
-            persistOrdersLocally(orders);
-            renderAll();
+            if (ordersMutationGeneration === deliveryMutationGeneration) {
+              target.requestedDeliveryDate = previousDate;
+              persistOrdersLocally(orders);
+              renderAll();
+            }
             console.warn("[Orders] delivery date update failed:", error && error.message);
             if (isAuthFailure(error)) {
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
@@ -5554,7 +5753,13 @@
         try {
           const parsed = JSON.parse(localStorage.getItem(LOG_STORAGE_KEY) || "[]");
           if (!Array.isArray(parsed)) return [];
-          return parsed.map(normalizeArchivedOrder).filter(Boolean);
+          return parsed
+            .map(normalizeArchivedOrder)
+            .filter(Boolean)
+            .filter(
+              (entry) =>
+                !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+            );
         } catch {
           return [];
         }
@@ -5562,7 +5767,11 @@
 
       const writeStoredArchive = () => {
         try {
-          localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(archivedOrders));
+          const safe = (archivedOrders || []).filter(
+            (entry) =>
+              !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+          );
+          localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(safe));
         } catch (error) {
           console.warn("[Monthly Report] could not save the log:", error && error.message);
         }
@@ -5594,10 +5803,15 @@
         );
         if (!record) return null;
 
+        bumpArchivedMutationGeneration();
+        /* Explicit re-filing clears any stale local archived tombstone for this
+           id so the server archive push is allowed to run. */
+        serverDeletedArchivedIds.delete(normalizeOrderKey(record.orderId));
+
         /* Keyed on orderId, so completing the same order twice updates the one
            entry rather than double-counting it against the month totals. */
         archivedOrders = archivedOrders
-          .filter((entry) => entry.orderId !== record.orderId)
+          .filter((entry) => normalizeOrderKey(entry.orderId) !== normalizeOrderKey(record.orderId))
           .concat([record]);
         sortArchivedOrders();
         writeStoredArchive();
@@ -5608,7 +5822,10 @@
       /* Undoes an archive. Only reached when the live row could not actually be
          removed, so the log and the dashboard cannot disagree about one sale. */
       const removeArchivedOrder = (orderId) => {
-        archivedOrders = archivedOrders.filter((entry) => entry.orderId !== orderId);
+        const removedKey = normalizeOrderKey(orderId);
+        bumpArchivedMutationGeneration();
+        serverDeletedArchivedIds.add(removedKey);
+        archivedOrders = archivedOrders.filter((entry) => normalizeOrderKey(entry.orderId) !== removedKey);
         writeStoredArchive();
         removeArchivedFromBackend(orderId);
       };
@@ -5623,6 +5840,12 @@
 
       const pushArchivedToBackend = (record) => {
         if (!backendReady || !backend || typeof backend.archiveOrder !== "function") {
+          markArchivedPushResult(record.orderId, false, "");
+          return Promise.resolve(false);
+        }
+        /* Never re-archive an entry that was explicitly deleted from the log:
+           a server archive of it would resurrect the deleted order. */
+        if (serverDeletedArchivedIds.has(normalizeOrderKey(record.orderId))) {
           markArchivedPushResult(record.orderId, false, "");
           return Promise.resolve(false);
         }
@@ -5656,7 +5879,21 @@
       let archivedPushInFlight = false;
       const retryPendingArchivedPushes = () => {
         if (!backendReady || archivedPushInFlight) return Promise.resolve();
-        const pending = archivedOrders.filter((entry) => entry._pendingPush === true);
+        const blocked = archivedOrders.filter((entry) =>
+          serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+        );
+        if (blocked.length) {
+          archivedOrders = archivedOrders.filter(
+            (entry) => !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+          );
+          writeStoredArchive();
+          renderAll();
+        }
+        const pending = archivedOrders.filter(
+          (entry) =>
+            entry._pendingPush === true &&
+            !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+        );
         if (!pending.length) {
           clearDashboardError("report-pending");
           return Promise.resolve();
@@ -5698,35 +5935,74 @@
          from it are pruned on a successful read, while local entries still
          marked _pendingPush are kept and retried so a failed filing is never
          lost or silently turned into phantom revenue. */
+      const fetchArchivedOrdersForDashboard = () => {
+        if (backend && typeof backend.fetchCompletedOrdersResult === "function") {
+          return withSyncRetry(() => backend.fetchCompletedOrdersResult());
+        }
+        return withSyncRetry(() => backend.fetchCompletedOrders()).then((rows) => ({
+          orders: Array.isArray(rows) ? rows : [],
+          archivedOrders: Array.isArray(rows) ? rows : [],
+          deletedIds: [],
+          tombstones: [],
+          revision: 0,
+          hasMeta: false,
+        }));
+      };
+
       let archivedInFlight = false;
+      let archivedReloadQueued = false;
       const loadArchivedOrders = (options) => {
         const silent = Boolean(options && options.silent);
         archivedOrders = readStoredArchive();
         sortArchivedOrders();
 
-        if (!backendReady || !backend || typeof backend.fetchCompletedOrders !== "function") {
+        if (
+          !backendReady ||
+          !backend ||
+          (typeof backend.fetchCompletedOrders !== "function" &&
+            typeof backend.fetchCompletedOrdersResult !== "function")
+        ) {
           renderAll();
           return Promise.resolve(true);
         }
-        if (archivedInFlight) return Promise.resolve(false);
+        if (archivedInFlight) {
+          archivedReloadQueued = true;
+          return Promise.resolve(false);
+        }
 
         archivedInFlight = true;
-        return withSyncRetry(() => backend.fetchCompletedOrders())
-          .then((rows) => {
-            const serverList = Array.isArray(rows)
-              ? rows
-                  .map(fromCompletedRow)
-                  .filter(Boolean)
-                  .map((record) => {
-                    record._pendingPush = false;
-                    record._pushError = "";
-                    return record;
-                  })
-              : [];
-            const serverById = new Map(
-              serverList.map((record) => [String(record.orderId).trim(), record])
+        const loadGeneration = archivedMutationGeneration;
+        return fetchArchivedOrdersForDashboard()
+          .then((result) => {
+            if (archivedMutationGeneration !== loadGeneration) {
+              archivedReloadQueued = true;
+              return false;
+            }
+            const rows = Array.isArray(result && result.archivedOrders)
+              ? result.archivedOrders
+              : Array.isArray(result && result.orders)
+                ? result.orders
+                : Array.isArray(result)
+                  ? result
+                  : [];
+            const tombstoned = deletedIdsFromResult(result, "archivedorder");
+            tombstoned.forEach((id) => serverDeletedArchivedIds.add(id));
+            const serverList = rows
+              .map(fromCompletedRow)
+              .filter(Boolean)
+              .map((record) => {
+                record._pendingPush = false;
+                record._pushError = "";
+                return record;
+              })
+              .filter(
+                (record) =>
+                  !serverDeletedArchivedIds.has(normalizeOrderKey(record.orderId))
+              );
+            const localEntries = readStoredArchive().filter(
+              (entry) =>
+                !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
             );
-            const localEntries = archivedOrders.slice();
             const merged = [];
             const seen = new Set();
 
@@ -5734,11 +6010,11 @@
                exists, keep its richer confirmation timestamp (the Sheet stores
                Completed At, but older rows may only have it locally). */
             serverList.forEach((record) => {
-              const id = String(record.orderId).trim();
+              const id = normalizeOrderKey(record.orderId);
               if (seen.has(id)) return;
               seen.add(id);
               const local = localEntries.find(
-                (entry) => String(entry.orderId).trim() === id
+                (entry) => normalizeOrderKey(entry.orderId) === id
               );
               const next = Object.assign({}, record, {
                 _pendingPush: false,
@@ -5754,15 +6030,19 @@
                prune everything else the server no longer knows about (stale
                cache from a deleted/undone archive row). */
             localEntries.forEach((entry) => {
-              const id = String(entry.orderId).trim();
+              const id = normalizeOrderKey(entry.orderId);
               if (seen.has(id)) return;
+              if (serverDeletedArchivedIds.has(id)) return;
               if (entry._pendingPush === true) {
                 seen.add(id);
                 merged.push(entry);
               }
             });
 
-            archivedOrders = merged;
+            archivedOrders = merged.filter(
+              (entry) =>
+                !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+            );
             sortArchivedOrders();
             writeStoredArchive();
             renderAll();
@@ -5776,6 +6056,10 @@
             return true;
           })
           .catch((error) => {
+            if (archivedMutationGeneration !== loadGeneration) {
+              archivedReloadQueued = true;
+              return false;
+            }
             console.warn(
               "[Monthly Report] could not load the server log:",
               error && error.message
@@ -5795,6 +6079,10 @@
           })
           .finally(() => {
             archivedInFlight = false;
+            if (archivedReloadQueued) {
+              archivedReloadQueued = false;
+              Promise.resolve().then(() => loadArchivedOrders({ silent: true }));
+            }
           });
       };
 
@@ -5893,9 +6181,9 @@
         return (
           '<td class="cell-order">' + escapeHTML(entry.orderId) +
             '<span class="cell-sub">Ordered ' + escapeHTML(formatDate(entry.createdAt)) + "</span></td>" +
-          '<td class="cell-strong">' + escapeHTML(entry.customerName || "â€”") +
+          '<td class="cell-strong">' + escapeHTML(entry.customerName || "—") +
             '<span class="cell-sub">' + escapeHTML(entry.phone || "No phone") +
-            (entry.email ? " Â· " + escapeHTML(entry.email) : "") + "</span></td>" +
+            (entry.email ? " · " + escapeHTML(entry.email) : "") + "</span></td>" +
           '<td class="cell-items"><ul>' +
             items.map((item) => "<li>" + escapeHTML(item.title) + " &times;" + escapeHTML(item.quantity) + "</li>").join("") +
             "</ul></td>" +
@@ -5922,7 +6210,7 @@
             '<span class="cell-sub">Ordered ' + escapeHTML(formatDate(order.createdAt)) + "</span></td>" +
           '<td class="cell-strong">' + escapeHTML(cellText(order.customerName)) +
             '<span class="cell-sub">' + escapeHTML(cellText(order.phone, "No phone")) +
-            (order.email ? " Â· " + escapeHTML(order.email) : "") + "</span></td>" +
+            (order.email ? " · " + escapeHTML(order.email) : "") + "</span></td>" +
           '<td class="cell-items"><ul>' +
             visibleItems(items).map((item) =>
               "<li>" + escapeHTML(item.title) + " &times;" + escapeHTML(item.quantity) + "</li>"
@@ -6081,7 +6369,7 @@ const exportLogCSV = () => {
 
         const currencyLabelForExport = currencyLabel();
         const lines = [
-          ["LUREÍ Dubai â€” Completed Orders Log"],
+          ["LUREÍ Dubai — Completed Orders Log"],
           /* Both filters, named separately: the file is only honest if a reader
              can tell which of the two actually narrowed it. */
           ["Timeframe", scope ? scope.meta.label : "All recorded orders"],
@@ -6189,7 +6477,7 @@ const exportCSV = () => {
 
         /* A summary block first, then a blank spacer, so the file opens with
            the executive answer rather than a wall of line items. */
-        rows.push(["LUREÍ Dubai â€” Executive Report"]);
+        rows.push(["LUREÍ Dubai — Executive Report"]);
         rows.push(["Period", range.meta.label]);
         rows.push(["Date range (GST)", describeRange(range)]);
         rows.push(["Exported", new Date().toISOString()]);
@@ -6206,7 +6494,7 @@ const exportCSV = () => {
         rows.push(["Unique buyers", metrics.buyers]);
         rows.push(["Repeat buyers", metrics.repeatBuyers]);
         rows.push(["Repeat buyer rate", formatPercent(metrics.repeatRate)]);
-        rows.push(["Peak ordering hour (GST)", hours.peak >= 0 ? String(hours.peak).padStart(2, "0") + ":00" : "â€”"]);
+        rows.push(["Peak ordering hour (GST)", hours.peak >= 0 ? String(hours.peak).padStart(2, "0") + ":00" : "—"]);
         rows.push([]);
         rows.push(["Category", "Units", "Share"]);
         categories.rows.forEach((row) => {

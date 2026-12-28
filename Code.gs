@@ -143,6 +143,76 @@ var PRODUCT_BACKUPS_HEADERS = [
 ];
 var PRODUCT_BACKUP_SCHEMA_VERSION_ = "1";
 
+/* Persistent deletion tombstones. Every delete (live order, archived order,
+   product) appends/keeps one row here keyed by normalized Type + Record ID.
+   Reads filter tombstoned ids out, writes fail closed for tombstoned product
+   ids, and restoreProductBackup explicitly clears the product tombstone.
+   Columns: Type (order | archivedOrder | product), Record ID, Deleted At,
+   Revision, Row ID (sheet row that was removed, when any), Reason. */
+var DELETED_RECORDS_SHEET_NAME_ = "Deleted Records";
+var DELETED_RECORDS_HEADERS = [
+  "Type",
+  "Record ID",
+  "Deleted At",
+  "Revision",
+  "Row ID",
+  "Reason",
+];
+var TOMBSTONE_TYPE_ = {
+  ORDER: "order",
+  ARCHIVED_ORDER: "archivedOrder",
+  PRODUCT: "product",
+};
+var DATA_REVISION_PROPERTY_ = "LUREI_DATA_REVISION";
+
+/* Explicit action allowlists. Unknown actions are refused before any sheet
+   access; admin actions additionally require a valid server token. */
+var PUBLIC_ACTIONS_ = {
+  products: true,
+  signIn: true,
+  insertOrder: true,
+};
+var ADMIN_ACTIONS_ = {
+  health: true,
+  orders: true,
+  archivedOrders: true,
+  listArchivedOrders: true,
+  addProduct: true,
+  deleteProduct: true,
+  updateProduct: true,
+  seedProducts: true,
+  syncProducts: true,
+  updateStock: true,
+  recordProductBackup: true,
+  listProductBackups: true,
+  verifyProduct: true,
+  restoreProductBackup: true,
+  restoreProduct: true,
+  updateOrderStatus: true,
+  updateOrderPaymentStatus: true,
+  updateDeliveryDate: true,
+  deleteOrder: true,
+  archiveOrder: true,
+  deleteArchivedOrder: true,
+};
+var ADMIN_MUTATION_ACTIONS_ = {
+  addProduct: true,
+  deleteProduct: true,
+  updateProduct: true,
+  seedProducts: true,
+  syncProducts: true,
+  updateStock: true,
+  recordProductBackup: true,
+  restoreProductBackup: true,
+  restoreProduct: true,
+  updateOrderStatus: true,
+  updateOrderPaymentStatus: true,
+  updateDeliveryDate: true,
+  deleteOrder: true,
+  archiveOrder: true,
+  deleteArchivedOrder: true,
+};
+
 var VERIFIED_PRODUCTS_ = {
   "1": { id: "1", title: "Aura Golden Stud", type: "earrings", category: "under-30", image: "assets/products/aura-golden-stud.jpg" },
   "2": { id: "2", title: "Cartier Inspired Bracelet", type: "bracelets", category: "under-30", image: "assets/products/cartier-inspired-bracelet.jpg" },
@@ -347,11 +417,21 @@ function payloadFromParams_(params) {
 }
 
 /* Shared action dispatcher for both doGet and doPost. Public by design:
-   products and insertOrder. Admin-only (runtime token required): orders,
-   health and every admin mutation. signIn validates credentials server-side. */
+   products, signIn and insertOrder. Every other action is allowlisted in
+   ADMIN_ACTIONS_ and requires a valid server token. Admin mutations also
+   support request-key idempotency (requestKey / idempotencyKey), so a client
+   retry after a transient failure returns the original result instead of
+   applying the mutation twice. */
 function handleAction_(action, payload, method) {
   try {
+    payload = payload && typeof payload === "object" ? payload : {};
     if (!action) action = method === "POST" ? "insertOrder" : "orders";
+    action = String(action).trim();
+    if (!PUBLIC_ACTIONS_[action] && !ADMIN_ACTIONS_[action]) {
+      /* Unknown actions error instead of silently inserting — a mistyped
+         action must never create a junk row or touch a sheet. */
+      return out_({ error: "Unknown action: " + action });
+    }
     if (action === "products") {
       var report = readProductsReport_();
       report.ok = true;
@@ -369,8 +449,10 @@ function handleAction_(action, payload, method) {
       }
     }
     if (action === "insertOrder") {
-      var record = insertOrder_(payload.order || payload);
-      return out_({ ok: true, result: "success", order: record });
+      var inserted = withIdempotentMutation_("insertOrder", payload, function () {
+        return insertOrder_(payload.order || payload);
+      });
+      return out_({ ok: true, result: "success", order: inserted, revision: dataRevision_() });
     }
     if (!isAdmin_(payload.apiKey)) return out_({ error: "Unauthorized" });
     if (action === "health") {
@@ -378,146 +460,232 @@ function handleAction_(action, payload, method) {
       return out_({
         ok: true,
         configured: true,
-        orders: countRows_(ordersSheet_()),
+        orders: readOrderRows_().length,
         products: healthReport.usableCount,
         rowCount: healthReport.rowCount,
         usableCount: healthReport.usableCount,
         sheetName: healthReport.sheetName,
         reason: healthReport.reason,
         message: healthReport.message,
+        deletedIds: healthReport.deletedIds || [],
+        revision: healthReport.revision || dataRevision_(),
       });
     }
     if (action === "orders") {
-      return out_(readOrderRows_());
+      var orderMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.ORDER);
+      return out_({
+        ok: true,
+        orders: readOrderRows_(),
+        deletedIds: orderMeta.deletedIds,
+        tombstones: orderMeta.tombstones,
+        revision: orderMeta.revision,
+      });
     }
     if (action === "archivedOrders" || action === "listArchivedOrders") {
-      return out_(readArchivedOrderRows_());
+      var archivedMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.ARCHIVED_ORDER);
+      var archivedRows = readArchivedOrderRows_();
+      return out_({
+        ok: true,
+        archivedOrders: archivedRows,
+        orders: archivedRows,
+        deletedIds: archivedMeta.deletedIds,
+        tombstones: archivedMeta.tombstones,
+        revision: archivedMeta.revision,
+      });
     }
-    switch (action) {
-      case "addProduct":
-        return out_({ ok: true, product: addProduct_(payload.product || payload) });
-      case "deleteProduct": {
-        /* Recycle-bin Permanent Delete: removes the row from the "Products"
-           tab by Product ID. Accepts every id spelling the clients send
-           (id / productId / product_id / nested inside product) so a valid
-           delete is never refused for a key-name mismatch. */
-        var rawProduct = payload.product && typeof payload.product === "object" ? payload.product : null;
-        var deleteProductId =
-          payload.id !== undefined && payload.id !== null && payload.id !== ""
-            ? payload.id
-            : payload.productId !== undefined && payload.productId !== null && payload.productId !== ""
-              ? payload.productId
-              : payload.product_id !== undefined && payload.product_id !== null && payload.product_id !== ""
-                ? payload.product_id
-                : payload["Product ID"] !== undefined && payload["Product ID"] !== null && payload["Product ID"] !== ""
-                  ? payload["Product ID"]
-                  : rawProduct
-                    ? rawProduct.id || rawProduct.productId || rawProduct.product_id || rawProduct["Product ID"] || ""
-                    : "";
-        var deletedProductId = deleteProduct_(deleteProductId);
-        return out_({
-          status: "success",
-          deletedId: deletedProductId,
-          ok: true,
-          deleted: deletedProductId,
-          message: "Product deleted successfully",
-        });
-      }
-      case "updateProduct":
-        return out_({ ok: true, product: updateProduct_(payload.product || payload) });
-      case "seedProducts":
-        return out_(seedOrSyncProducts_(payload, "seed"));
-      case "syncProducts":
-        return out_(seedOrSyncProducts_(payload, "sync"));
-      case "updateStock": {
-        var stocked = updateStock_(payload.id, payload.stock);
-        return out_({ ok: true, id: stocked.id, stock: stocked.stock });
-      }
-      case "recordProductBackup":
-        return out_({ ok: true, snapshot: recordProductBackup_(payload) });
-      case "listProductBackups":
-        return out_({ ok: true, snapshots: listProductBackups_(payload) });
-      case "verifyProduct":
-        return out_({ ok: true, product: verifyProduct_(payload) });
-      case "restoreProductBackup":
-        return out_({ ok: true, restored: restoreProductBackup_(payload) });
-      case "updateOrderStatus":
-        return out_({ ok: true, order: updateOrderStatus_(payload.orderId, payload.status) });
-      case "updateOrderPaymentStatus":
-        /* Payment status is independent of fulfilment status, so it gets its
-           own column/action. Accepts paymentStatus (canonical) or status so
-           either spelling the client sends persists. */
-        return out_({
-          ok: true,
-          order: updateOrderPaymentStatus_(
-            payload.orderId,
-            payload.paymentStatus !== undefined ? payload.paymentStatus : payload.status
-          ),
-        });
-      case "updateDeliveryDate":
-        return out_({
-          ok: true,
-          order: updateDeliveryDate_(payload.orderId, payload.date !== undefined ? payload.date : payload.deliveryDate),
-        });
-      case "deleteOrder": {
-        /* Accepts every id spelling the clients send (orderId / order_id /
-           id / "Order ID", or nested inside order) so a valid delete is
-           never refused for a key-name mismatch. */
-        var rawOrder = payload.order && typeof payload.order === "object" ? payload.order : null;
-        var deleteId =
-          payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
-            ? payload.orderId
-            : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
-              ? payload.order_id
-              : payload.id !== undefined && payload.id !== null && payload.id !== ""
-                ? payload.id
-                : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
-                  ? payload["Order ID"]
-                  : rawOrder
-                    ? rawOrder.orderId || rawOrder.order_id || rawOrder.id || rawOrder["Order ID"] || ""
-                    : "";
-        var deletedId = deleteOrder_(deleteId);
-        return out_({
-          status: "success",
-          deletedId: deletedId,
-          ok: true,
-          deleted: deletedId,
-          message: "Order deleted successfully",
-        });
-      }
-      case "archiveOrder":
-        return out_({ ok: true, order: archiveOrder_(payload.order || payload) });
-      case "deleteArchivedOrder": {
-        var archivedRaw =
-          payload.order && typeof payload.order === "object" ? payload.order : null;
-        var archivedId =
-          payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
-            ? payload.orderId
-            : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
-              ? payload.order_id
-              : payload.id !== undefined && payload.id !== null && payload.id !== ""
-                ? payload.id
-                : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
-                  ? payload["Order ID"]
-                  : archivedRaw
-                    ? archivedRaw.orderId || archivedRaw.order_id || archivedRaw.id || archivedRaw["Order ID"] || ""
-                    : "";
-        var deletedArchivedId = deleteArchivedOrder_(archivedId);
-        return out_({
-          status: "success",
-          deletedId: deletedArchivedId,
-          ok: true,
-          deleted: deletedArchivedId,
-          message: "Archived order deleted successfully",
-        });
-      }
-      default:
-        /* Unknown actions error instead of silently inserting — a mistyped
-           action must never create a junk row. */
-        return out_({ error: "Unknown action: " + action });
+    var result;
+    if (ADMIN_MUTATION_ACTIONS_[action]) {
+      result = withIdempotentMutation_(action, payload, function () {
+        return performAdminAction_(action, payload);
+      });
+    } else {
+      result = performAdminAction_(action, payload);
     }
+    return out_(result);
   } catch (err) {
     return out_({ error: String((err && err.message) || err) });
+  }
+}
+
+/* Executes an allowlisted admin action and returns its JSON-ready result. */
+function performAdminAction_(action, payload) {
+  switch (action) {
+    case "listArchivedOrders":
+    case "archivedOrders":
+      return {
+        ok: true,
+        archivedOrders: readArchivedOrderRows_(),
+        deletedIds: tombstoneMetadata_(TOMBSTONE_TYPE_.ARCHIVED_ORDER).deletedIds,
+        revision: dataRevision_(),
+      };
+    case "addProduct": {
+      var addedProduct = addProduct_(payload.product || payload);
+      return { ok: true, product: addedProduct, revision: dataRevision_() };
+    }
+    case "deleteProduct": {
+      /* Recycle-bin Permanent Delete: removes the row from the "Products"
+         tab by Product ID and records a persistent tombstone so stale
+         cache/Sheet copies can never resurrect the piece. Accepts every id
+         spelling the clients send (id / productId / product_id / nested
+         inside product) so a valid delete is never refused for a key-name
+         mismatch. */
+      var rawProduct = payload.product && typeof payload.product === "object" ? payload.product : null;
+      var deleteProductId =
+        payload.id !== undefined && payload.id !== null && payload.id !== ""
+          ? payload.id
+          : payload.productId !== undefined && payload.productId !== null && payload.productId !== ""
+            ? payload.productId
+            : payload.product_id !== undefined && payload.product_id !== null && payload.product_id !== ""
+              ? payload.product_id
+              : payload["Product ID"] !== undefined && payload["Product ID"] !== null && payload["Product ID"] !== ""
+                ? payload["Product ID"]
+                : rawProduct
+                  ? rawProduct.id || rawProduct.productId || rawProduct.product_id || rawProduct["Product ID"] || ""
+                  : "";
+      var deletedProductId = deleteProduct_(deleteProductId);
+      return {
+        status: "success",
+        deletedId: deletedProductId,
+        ok: true,
+        deleted: deletedProductId,
+        deletedIds: [String(deletedProductId)],
+        revision: dataRevision_(),
+        message: "Product deleted successfully",
+      };
+    }
+    case "updateProduct": {
+      var updatedProduct = updateProduct_(payload.product || payload);
+      return { ok: true, product: updatedProduct, revision: dataRevision_() };
+    }
+    case "seedProducts":
+      return seedOrSyncProducts_(payload, "seed");
+    case "syncProducts":
+      return seedOrSyncProducts_(payload, "sync");
+    case "updateStock": {
+      var stocked = updateStock_(payload.id, payload.stock);
+      return { ok: true, id: stocked.id, stock: stocked.stock, revision: dataRevision_() };
+    }
+    case "recordProductBackup":
+      return { ok: true, snapshot: recordProductBackup_(payload), revision: dataRevision_() };
+    case "listProductBackups": {
+      var backupMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT);
+      return {
+        ok: true,
+        snapshots: listProductBackups_(payload),
+        deletedIds: backupMeta.deletedIds,
+        revision: backupMeta.revision,
+      };
+    }
+    case "verifyProduct":
+      return { ok: true, product: verifyProduct_(payload), revision: dataRevision_() };
+    case "restoreProductBackup": {
+      var restored = restoreProductBackup_(payload);
+      return {
+        ok: true,
+        restored: restored,
+        deletedIds: tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT).deletedIds,
+        restoredId: restored && restored.product ? String(restored.product.id) : "",
+        revision: dataRevision_(),
+      };
+    }
+    case "restoreProduct": {
+      var restoredDirect = restoreProduct_(payload);
+      var restoredMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT);
+      return {
+        ok: true,
+        product: restoredDirect.product,
+        restored: restoredDirect,
+        restoredId: restoredDirect && restoredDirect.product ? String(restoredDirect.product.id) : "",
+        deletedIds: restoredMeta.deletedIds,
+        tombstones: restoredMeta.tombstones,
+        revision: dataRevision_(),
+      };
+    }
+    case "updateOrderStatus":
+      return {
+        ok: true,
+        order: updateOrderStatus_(payload.orderId, payload.status),
+        revision: dataRevision_(),
+      };
+    case "updateOrderPaymentStatus":
+      /* Payment status is independent of fulfilment status, so it gets its
+         own column/action. Accepts paymentStatus (canonical) or status so
+         either spelling the client sends persists. */
+      return {
+        ok: true,
+        order: updateOrderPaymentStatus_(
+          payload.orderId,
+          payload.paymentStatus !== undefined ? payload.paymentStatus : payload.status
+        ),
+        revision: dataRevision_(),
+      };
+    case "updateDeliveryDate":
+      return {
+        ok: true,
+        order: updateDeliveryDate_(
+          payload.orderId,
+          payload.date !== undefined ? payload.date : payload.deliveryDate
+        ),
+        revision: dataRevision_(),
+      };
+    case "deleteOrder": {
+      /* Accepts every id spelling the clients send (orderId / order_id /
+         id / "Order ID", or nested inside order) so a valid delete is
+         never refused for a key-name mismatch. */
+      var rawOrder = payload.order && typeof payload.order === "object" ? payload.order : null;
+      var deleteId =
+        payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
+          ? payload.orderId
+          : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
+            ? payload.order_id
+            : payload.id !== undefined && payload.id !== null && payload.id !== ""
+              ? payload.id
+              : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
+                ? payload["Order ID"]
+                : rawOrder
+                  ? rawOrder.orderId || rawOrder.order_id || rawOrder.id || rawOrder["Order ID"] || ""
+                  : "";
+      var deletedId = deleteOrder_(deleteId);
+      return {
+        status: "success",
+        deletedId: deletedId,
+        ok: true,
+        deleted: deletedId,
+        deletedIds: [String(deletedId)],
+        revision: dataRevision_(),
+        message: "Order deleted successfully",
+      };
+    }
+    case "archiveOrder":
+      return { ok: true, order: archiveOrder_(payload.order || payload), revision: dataRevision_() };
+    case "deleteArchivedOrder": {
+      var archivedRaw =
+        payload.order && typeof payload.order === "object" ? payload.order : null;
+      var archivedId =
+        payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
+          ? payload.orderId
+          : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
+            ? payload.order_id
+            : payload.id !== undefined && payload.id !== null && payload.id !== ""
+              ? payload.id
+              : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
+                ? payload["Order ID"]
+                : archivedRaw
+                  ? archivedRaw.orderId || archivedRaw.order_id || archivedRaw.id || archivedRaw["Order ID"] || ""
+                  : "";
+      var deletedArchivedId = deleteArchivedOrder_(archivedId);
+      return {
+        status: "success",
+        deletedId: deletedArchivedId,
+        ok: true,
+        deleted: deletedArchivedId,
+        deletedIds: [String(deletedArchivedId)],
+        revision: dataRevision_(),
+        message: "Archived order deleted successfully",
+      };
+    }
+    default:
+      throw new Error("Unknown action: " + action);
   }
 }
 
@@ -564,14 +732,334 @@ function isAdmin_(key) {
   return safeEqual_(given, expected);
 }
 
+/* Reentrant script lock: nested calls (e.g. withIdempotentMutation_ wrapping
+   an insert/delete that also locks) reuse the outer lock instead of deadlocking
+   or releasing it early. */
+var withLockDepth_ = 0;
 function withLock_(fn) {
+  if (withLockDepth_ > 0) {
+    withLockDepth_++;
+    try {
+      return fn();
+    } finally {
+      withLockDepth_--;
+    }
+  }
   var lock = LockService.getScriptLock();
   lock.waitLock(15000);
+  withLockDepth_ = 1;
   try {
     return fn();
   } finally {
-    lock.releaseLock();
+    withLockDepth_ = 0;
+    try {
+      lock.releaseLock();
+    } catch (err) {}
   }
+}
+
+/* ===================== tombstones + revision + idempotency =============== */
+
+function dataRevision_() {
+  var raw = prop_(DATA_REVISION_PROPERTY_, "0");
+  var num = parseInt(String(raw || "0"), 10);
+  return isFinite(num) && num > 0 ? num : 0;
+}
+
+var revisionBatchDepth_ = 0;
+var revisionBatchPending_ = false;
+
+function bumpRevision_() {
+  if (revisionBatchDepth_ > 0) {
+    revisionBatchPending_ = true;
+    return dataRevision_();
+  }
+  var next = dataRevision_() + 1;
+  try {
+    PropertiesService.getScriptProperties().setProperty(DATA_REVISION_PROPERTY_, String(next));
+  } catch (err) {
+    return dataRevision_();
+  }
+  return next;
+}
+
+/* Bulk writers (seed/sync) bump the revision once at the end instead of once
+   per row, keeping Script Properties writes cheap. */
+function withBatchedRevision_(fn) {
+  revisionBatchDepth_++;
+  try {
+    return fn();
+  } finally {
+    revisionBatchDepth_--;
+    if (revisionBatchDepth_ === 0 && revisionBatchPending_) {
+      revisionBatchPending_ = false;
+      bumpRevision_();
+    }
+  }
+}
+
+function deletedRecordsSheet_() {
+  var sheets = ss_().getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName() === DELETED_RECORDS_SHEET_NAME_) return sheets[i];
+  }
+  return null;
+}
+
+function ensureDeletedRecordsHeaders_(sheet) {
+  if (!sheet) return;
+  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 1) {
+    var first = String(sheet.getRange(1, 1).getValue());
+    if (first !== "") return;
+  }
+  sheet
+    .getRange(1, 1, 1, DELETED_RECORDS_HEADERS.length)
+    .setValues([DELETED_RECORDS_HEADERS]);
+  sheet.getRange(1, 1, 1, DELETED_RECORDS_HEADERS.length).setFontWeight("bold");
+}
+
+function ensureDeletedRecordsSheet_() {
+  var sheet = deletedRecordsSheet_();
+  if (sheet) {
+    ensureDeletedRecordsHeaders_(sheet);
+    return sheet;
+  }
+  var spreadsheet = ss_();
+  var sheets = spreadsheet.getSheets();
+  var insertAt = -1;
+  for (var i = 0; i < sheets.length; i++) {
+    if (sheets[i].getName() === "Products") insertAt = i + 1;
+  }
+  try {
+    sheet =
+      insertAt > -1 && insertAt <= sheets.length
+        ? spreadsheet.insertSheet(DELETED_RECORDS_SHEET_NAME_, insertAt)
+        : spreadsheet.insertSheet(DELETED_RECORDS_SHEET_NAME_);
+  } catch (err) {
+    sheet = spreadsheet.insertSheet(DELETED_RECORDS_SHEET_NAME_);
+  }
+  ensureDeletedRecordsHeaders_(sheet);
+  return sheet;
+}
+
+function normalizeTombstoneType_(type) {
+  var key = normalizeKey_(type);
+  if (key === "order" || key === "orders") return TOMBSTONE_TYPE_.ORDER;
+  if (key === "archivedorder" || key === "archivedorders") return TOMBSTONE_TYPE_.ARCHIVED_ORDER;
+  if (key === "product" || key === "products") return TOMBSTONE_TYPE_.PRODUCT;
+  return "";
+}
+
+/* Reads every persistent tombstone. Read-only: never creates the tab. */
+function readTombstones_() {
+  var sheet = deletedRecordsSheet_();
+  if (!sheet || sheet.getLastRow() < 2) return [];
+  var head = headers_(sheet);
+  if (!head.length) return [];
+  var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
+  var result = [];
+  for (var i = 0; i < data.length; i++) {
+    var row = rowObject_(head, data[i]);
+    var type = normalizeTombstoneType_(pick_(row, ["Type", "type", "Record Type"], ""));
+    var recordId = String(
+      pick_(row, ["Record ID", "recordId", "record_id", "ID", "id"], "")
+    ).trim();
+    if (!type || !recordId) continue;
+    var rawRev = pick_(row, ["Revision", "revision"], 0);
+    var revNum = Number(rawRev);
+    var deletedAt = pick_(row, ["Deleted At", "deletedAt", "deleted_at", "Timestamp"], "");
+    if (deletedAt instanceof Date) deletedAt = deletedAt.toISOString();
+    result.push({
+      type: type,
+      recordId: recordId,
+      normalizedId: normalizeId_(recordId),
+      deletedAt: deletedAt ? String(deletedAt) : "",
+      revision: isFinite(revNum) ? revNum : 0,
+      rowId: String(pick_(row, ["Row ID", "rowId", "row_id"], "")).trim(),
+      reason: String(pick_(row, ["Reason", "reason"], "")).trim(),
+    });
+  }
+  return result;
+}
+
+function tombstoneIdSet_(type) {
+  var canonical = normalizeTombstoneType_(type);
+  var set = {};
+  if (!canonical) return set;
+  var all = readTombstones_();
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].type === canonical) set[all[i].normalizedId] = true;
+  }
+  return set;
+}
+
+function findTombstoneRow_(sheet, type, id) {
+  if (!sheet || sheet.getLastRow() < 2) return null;
+  var canonical = normalizeTombstoneType_(type);
+  var key = normalizeId_(id);
+  if (!canonical || !key) return null;
+  var head = headers_(sheet);
+  if (!head.length) return null;
+  var values = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
+  for (var i = 0; i < values.length; i++) {
+    var row = rowObject_(head, values[i]);
+    var rowType = normalizeTombstoneType_(pick_(row, ["Type", "type", "Record Type"], ""));
+    var rowId = normalizeId_(
+      pick_(row, ["Record ID", "recordId", "record_id", "ID", "id"], "")
+    );
+    if (rowType === canonical && rowId === key) return i + 2;
+  }
+  return null;
+}
+
+function tombstoneFor_(type, id) {
+  var canonical = normalizeTombstoneType_(type);
+  var raw = String(id === undefined || id === null ? "" : id).trim();
+  if (!canonical || !raw) return null;
+  var sheet = deletedRecordsSheet_();
+  if (!sheet) return null;
+  var row = findTombstoneRow_(sheet, canonical, raw);
+  if (!row) return null;
+  return { type: canonical, recordId: raw, row: row };
+}
+
+/* Persistent, idempotent delete marker. A repeat delete finds the existing
+   row and does not bump the revision. */
+function registerTombstone_(type, id, reason, rowId) {
+  var canonical = normalizeTombstoneType_(type);
+  var raw = String(id === undefined || id === null ? "" : id).trim();
+  if (!canonical || !raw) return null;
+  var sheet = ensureDeletedRecordsSheet_();
+  var existingRow = findTombstoneRow_(sheet, canonical, raw);
+  if (existingRow) {
+    var existingHead = headers_(sheet);
+    var existing = rowObject_(
+      existingHead,
+      sheet.getRange(existingRow, 1, 1, existingHead.length).getValues()[0]
+    );
+    return {
+      updated: false,
+      type: canonical,
+      recordId: String(pick_(existing, ["Record ID", "recordId", "record_id"], raw)).trim(),
+      revision: Number(pick_(existing, ["Revision", "revision"], dataRevision_())) || dataRevision_(),
+    };
+  }
+  var revision = bumpRevision_();
+  var deletedAt = new Date().toISOString();
+  appendByHeaders_(sheet, {
+    Type: canonical,
+    "Record ID": raw,
+    "Deleted At": deletedAt,
+    Revision: revision,
+    "Row ID": rowId === undefined || rowId === null ? "" : rowId,
+    Reason: reason ? String(reason) : "",
+  });
+  SpreadsheetApp.flush();
+  return { updated: true, type: canonical, recordId: raw, revision: revision, deletedAt: deletedAt };
+}
+
+/* Explicit admin un-delete (restore from Vault / re-file archived order).
+   Removes every matching tombstone row and bumps the revision. Returns true
+   when at least one row was removed. */
+function clearTombstone_(type, id) {
+  var sheet = deletedRecordsSheet_();
+  var canonical = normalizeTombstoneType_(type);
+  var key = normalizeId_(id);
+  if (!sheet || !canonical || !key || sheet.getLastRow() < 2) return false;
+  var head = headers_(sheet);
+  if (!head.length) return false;
+  var values = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
+  var rowsToDelete = [];
+  for (var i = 0; i < values.length; i++) {
+    var row = rowObject_(head, values[i]);
+    var rowType = normalizeTombstoneType_(pick_(row, ["Type", "type", "Record Type"], ""));
+    var rowId = normalizeId_(
+      pick_(row, ["Record ID", "recordId", "record_id", "ID", "id"], "")
+    );
+    if (rowType === canonical && rowId === key) rowsToDelete.push(i + 2);
+  }
+  if (!rowsToDelete.length) return false;
+  for (var r = rowsToDelete.length - 1; r >= 0; r--) sheet.deleteRow(rowsToDelete[r]);
+  SpreadsheetApp.flush();
+  bumpRevision_();
+  return true;
+}
+
+function tombstoneMetadata_(type) {
+  var canonical = normalizeTombstoneType_(type);
+  var tombstones = [];
+  var deletedIds = [];
+  if (canonical) {
+    var all = readTombstones_();
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].type !== canonical) continue;
+      deletedIds.push(all[i].recordId);
+      tombstones.push({
+        id: all[i].recordId,
+        type: all[i].type,
+        deletedAt: all[i].deletedAt,
+        revision: all[i].revision,
+        reason: all[i].reason,
+        rowId: all[i].rowId,
+      });
+    }
+  }
+  return { deletedIds: deletedIds, tombstones: tombstones, revision: dataRevision_() };
+}
+
+function requestKeyFrom_(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  var raw =
+    payload.requestKey !== undefined
+      ? payload.requestKey
+      : payload.request_key !== undefined
+        ? payload.request_key
+        : payload.idempotencyKey !== undefined
+          ? payload.idempotencyKey
+          : payload.idempotency_key;
+  var key = String(raw === undefined || raw === null ? "" : raw).trim();
+  if (!key) return "";
+  return key.length > 200 ? key.slice(0, 200) : key;
+}
+
+function sha256Hex_(value) {
+  return hexFromBytes_(
+    Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(value))
+  );
+}
+
+/* Runs a mutation under the script lock with optional request-key idempotency.
+   A repeated requestKey for the same action returns the cached successful
+   result (CacheService, 6h) instead of applying the mutation twice. Failed
+   results are never cached, so a retry after a real error still executes. */
+function withIdempotentMutation_(action, payload, fn) {
+  var requestKey = requestKeyFrom_(payload);
+  if (!requestKey) return withLock_(fn);
+  return withLock_(function () {
+    var cache = null;
+    var cacheKey = "";
+    try {
+      cache = CacheService.getScriptCache();
+      cacheKey = "LUREI_IDEM_" + sha256Hex_(String(action) + ":" + requestKey);
+      var cached = cache.get(cacheKey);
+      if (cached) {
+        var parsed = JSON.parse(cached);
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    } catch (err) {
+      cache = null;
+    }
+    var result = fn();
+    try {
+      if (cache && cacheKey && (!result || result.ok !== false)) {
+        var serialized = JSON.stringify(result);
+        if (serialized && serialized.length < 90000) {
+          cache.put(cacheKey, serialized, 21600);
+        }
+      }
+    } catch (err2) {}
+    return result;
+  });
 }
 
 function ss_() {
@@ -654,7 +1142,7 @@ var PRODUCT_SHEET_ALIASES_ = [
   "productcatalog", "items", "stock",
 ];
 var PRODUCT_SHEET_EXCLUDE_PATTERN_ =
-  /(order|archive|backup|recycle|trash|bin|history|log|audit|setting|config|meta|summary|report|customer|user|admin|payment|invoice)/;
+  /(order|archive|backup|recycle|trash|bin|history|log|audit|setting|config|meta|summary|report|customer|user|admin|payment|invoice|deleted|tombstone|record)/;
 
 function productSheetHeaderScore_(sheet) {
   if (!sheet) return { score: 0, hasTitle: false, hasPrice: false, hasImage: false, hasId: false };
@@ -1086,9 +1574,15 @@ function readOrderRows_() {
   var head = data[0].map(function (h) {
     return String(h);
   });
+  var deletedSet = tombstoneIdSet_(TOMBSTONE_TYPE_.ORDER);
   var result = [];
   for (var i = 1; i < data.length; i++) {
-    result.push(rowObject_(head, data[i]));
+    var row = rowObject_(head, data[i]);
+    var idKey = normalizeId_(
+      pick_(row, ["Order ID", "OrderID", "Order Id", "order_id", "orderId", "ID", "id"], "")
+    );
+    if (idKey && deletedSet[idKey]) continue;
+    result.push(row);
   }
   return result;
 }
@@ -1098,10 +1592,29 @@ function insertOrder_(order) {
     order = order && typeof order === "object" ? order : {};
     var items = pick_(order, ["items", "Items Purchased", "Items"], []);
     var total = Number(pick_(order, ["total", "totalAmount", "totalAED", "Total Amount"], 0));
+    var suppliedOrderId = String(
+      pick_(order, ["orderId", "order_id", "Order ID"], "") || ""
+    ).trim();
+    var orderId = suppliedOrderId;
+    var sheet = ordersSheet_();
+    if (!orderId) {
+      for (var attempt = 0; attempt < 5; attempt++) {
+        var candidate = "LUREI-" + Math.floor(10000 + Math.random() * 90000);
+        if (!findOrderRow_(sheet, candidate) && !tombstoneFor_(TOMBSTONE_TYPE_.ORDER, candidate)) {
+          orderId = candidate;
+          break;
+        }
+      }
+      if (!orderId) orderId = "LUREI-" + Date.now();
+    }
+    /* A deleted order ID is permanently retired: a retried/queued client
+       insert must never resurrect it. The dashboard and storefront generate
+       a fresh Order ID for genuinely new orders. */
+    if (tombstoneFor_(TOMBSTONE_TYPE_.ORDER, orderId)) {
+      throw new Error("Order id " + orderId + " was deleted and cannot be re-created.");
+    }
     var record = {
-      "Order ID":
-        pick_(order, ["orderId", "order_id", "Order ID"], "") ||
-        "LUREI-" + Math.floor(10000 + Math.random() * 90000),
+      "Order ID": orderId,
       "Customer Name": pick_(order, ["customerName", "Customer Name", "customer", "name"], "N/A"),
       Email: pick_(order, ["email", "Email"], "N/A"),
       Phone: pick_(order, ["phone", "Phone"], "N/A"),
@@ -1116,8 +1629,21 @@ function insertOrder_(order) {
       Status: pick_(order, ["status", "Status"], "Pending"),
       Date: pick_(order, ["date", "createdAt", "created_at", "Date"], new Date().toISOString()),
     };
-    var sheet = ordersSheet_();
+    /* Idempotent by Order ID: a retried insert with an explicit Order ID
+       returns the existing row instead of appending a duplicate. */
+    var existingRow = suppliedOrderId ? findOrderRow_(sheet, orderId) : null;
+    if (existingRow) {
+      var head = headers_(sheet);
+      var existing = rowObject_(
+        head,
+        sheet.getRange(existingRow, 1, 1, head.length).getValues()[0]
+      );
+      existing._row = existingRow;
+      return existing;
+    }
     var rowNumber = appendByHeaders_(sheet, record);
+    SpreadsheetApp.flush();
+    bumpRevision_();
     record._row = rowNumber;
     return record;
   });
@@ -1125,6 +1651,9 @@ function insertOrder_(order) {
 
 function updateOrderStatus_(orderId, status) {
   return withLock_(function () {
+    if (tombstoneFor_(TOMBSTONE_TYPE_.ORDER, orderId)) {
+      throw new Error("Order id " + orderId + " was deleted and cannot be updated.");
+    }
     var sheet = ordersSheet_();
     var row = findOrderRow_(sheet, orderId);
     if (!row) throw new Error("No order with id " + orderId);
@@ -1132,6 +1661,8 @@ function updateOrderStatus_(orderId, status) {
     if (!setCellByNames_(sheet, row, ["Status", "status"], next)) {
       throw new Error("No Status column on the Orders sheet.");
     }
+    SpreadsheetApp.flush();
+    bumpRevision_();
     return { orderId: orderId, status: next };
   });
 }
@@ -1149,6 +1680,9 @@ function updateOrderPaymentStatus_(orderId, status) {
        dashboard's badge text. Anything not "completed" is Pending. */
     var raw = String(status === undefined || status === null ? "" : status).trim().toLowerCase();
     var next = raw === "completed" || raw === "paid" || raw === "complete" ? "Completed" : "Pending";
+    if (tombstoneFor_(TOMBSTONE_TYPE_.ORDER, key)) {
+      throw new Error("Order id " + key + " was deleted and cannot be updated.");
+    }
     var sheet = ordersSheet_();
     var row = findOrderRow_(sheet, key);
     if (!row) throw new Error("No order with id " + key);
@@ -1159,6 +1693,8 @@ function updateOrderPaymentStatus_(orderId, status) {
       col = headerCol;
     }
     sheet.getRange(row, col).setValue(next);
+    SpreadsheetApp.flush();
+    bumpRevision_();
     return { orderId: key, paymentStatus: next };
   });
 }
@@ -1168,18 +1704,19 @@ function deleteOrder_(orderId) {
     /* ID-based, never index-based: row numbers shift after every delete, so
        the client always sends the Order ID and the row is re-resolved here
        at write time across all known ID columns (Order ID / OrderID / id /
-       Column A/B fallback) with normalized comparison. On a match the row is
-       deleted immediately and a clean success is returned — no strict
-       post-delete blockers: the deleteRow call inside the script lock is
-       authoritative, and a stale re-read must never convert a valid delete
-       into a "refused" error for the dashboard. */
+       Column A/B fallback) with normalized comparison. A persistent
+       tombstone is always registered (even when the live row is already
+       gone), so stale caches/polls can never resurrect the order and a
+       retried delete is idempotent. */
     var raw = String(orderId === undefined || orderId === null ? "" : orderId).trim();
     if (!raw) throw new Error("deleteOrder needs an orderId.");
     var sheet = ordersSheet_();
     var row = findOrderRow_(sheet, raw);
-    if (!row) throw new Error("No order with id " + raw);
-    sheet.deleteRow(row);
-    SpreadsheetApp.flush();
+    if (row) {
+      sheet.deleteRow(row);
+      SpreadsheetApp.flush();
+    }
+    registerTombstone_(TOMBSTONE_TYPE_.ORDER, raw, "deleteOrder", row || "");
     return String(raw);
   });
 }
@@ -1192,6 +1729,9 @@ function updateDeliveryDate_(orderId, date) {
     var key = String(orderId === undefined || orderId === null ? "" : orderId).trim();
     if (!key) throw new Error("updateDeliveryDate needs an orderId.");
     var next = String(date === undefined || date === null ? "" : date).trim();
+    if (tombstoneFor_(TOMBSTONE_TYPE_.ORDER, key)) {
+      throw new Error("Order id " + key + " was deleted and cannot be updated.");
+    }
     var sheet = ordersSheet_();
     var row = findOrderRow_(sheet, key);
     if (!row) throw new Error("No order with id " + key);
@@ -1202,6 +1742,8 @@ function updateDeliveryDate_(orderId, date) {
       col = headerCol;
     }
     sheet.getRange(row, col).setValue(next);
+    SpreadsheetApp.flush();
+    bumpRevision_();
     return { orderId: key, date: next };
   });
 }
@@ -1214,10 +1756,16 @@ function readArchivedOrderRows_() {
   var head = headers_(sheet);
   if (!head.length) return [];
   var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
+  var deletedSet = tombstoneIdSet_(TOMBSTONE_TYPE_.ARCHIVED_ORDER);
   var result = [];
   for (var i = 0; i < data.length; i++) {
     if (String(data[i][0] === null || data[i][0] === undefined ? "" : data[i][0]).trim() === "") continue;
-    result.push(rowObject_(head, data[i]));
+    var row = rowObject_(head, data[i]);
+    var idKey = normalizeId_(
+      pick_(row, ["Order ID", "OrderID", "Order Id", "order_id", "orderId", "ID", "id"], "")
+    );
+    if (idKey && deletedSet[idKey]) continue;
+    result.push(row);
   }
   return result;
 }
@@ -1237,7 +1785,8 @@ function archiveOrder_(order) {
     var liveSheet = ordersSheet_();
     var liveRow = findOrderRow_(liveSheet, orderId);
     var markLiveDelivered = function () {
-      if (!liveRow) return;
+      /* Never touch a tombstoned live order (a deleted order must stay gone). */
+      if (!liveRow || tombstoneFor_(TOMBSTONE_TYPE_.ORDER, orderId)) return;
       try {
         setCellByNames_(liveSheet, liveRow, ["Status", "status"], "delivered");
       } catch (err) {}
@@ -1247,6 +1796,10 @@ function archiveOrder_(order) {
     var existing = findOrderRow_(sheet, orderId);
     if (existing) {
       markLiveDelivered();
+      /* Explicit admin re-file clears any archivedOrder tombstone so a
+         rolled-back filing can be retried for the same Order ID. */
+      clearTombstone_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, orderId);
+      SpreadsheetApp.flush();
       var head = headers_(sheet);
       var current = rowObject_(
         head,
@@ -1300,7 +1853,10 @@ function archiveOrder_(order) {
     };
     appendByHeaders_(sheet, record);
     SpreadsheetApp.flush();
+    clearTombstone_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, orderId);
     markLiveDelivered();
+    SpreadsheetApp.flush();
+    bumpRevision_();
     return { orderId: orderId, status: "Completed", completedAt: completedAt };
   });
 }
@@ -1311,9 +1867,12 @@ function deleteArchivedOrder_(orderId) {
     if (!raw) throw new Error("deleteArchivedOrder needs an orderId.");
     var sheet = archivedOrdersSheet_();
     var row = sheet ? findOrderRow_(sheet, raw) : null;
-    if (!row) throw new Error("No order with id " + raw + " in archived orders.");
-    sheet.deleteRow(row);
-    SpreadsheetApp.flush();
+    if (row) {
+      sheet.deleteRow(row);
+      SpreadsheetApp.flush();
+    }
+    /* Always tombstone (idempotent retry), even if the row was already gone. */
+    registerTombstone_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, raw, "deleteArchivedOrder", row || "");
     return raw;
   });
 }
@@ -1941,6 +2500,15 @@ function isUsableProductRow_(row) {
 function readProductsReport_() {
   var info = productsSheetInfo_();
   var sheet = info.sheet;
+  var allTombstones = readTombstones_();
+  var deletedSet = {};
+  var deletedIds = [];
+  for (var t = 0; t < allTombstones.length; t++) {
+    if (allTombstones[t].type !== TOMBSTONE_TYPE_.PRODUCT) continue;
+    deletedSet[allTombstones[t].normalizedId] = true;
+    deletedIds.push(allTombstones[t].recordId);
+  }
+  var productTombstones = tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT).tombstones;
   var report = {
     products: [],
     sheetName: info.sheetName || "",
@@ -1949,6 +2517,10 @@ function readProductsReport_() {
     usableCount: 0,
     rejectedCount: 0,
     skippedInactiveCount: 0,
+    skippedDeletedCount: 0,
+    deletedIds: deletedIds,
+    tombstones: productTombstones,
+    revision: dataRevision_(),
     rejectedSamples: [],
     reason: "",
     message: "",
@@ -1995,17 +2567,27 @@ function readProductsReport_() {
     if (blank) continue;
     report.rowCount++;
     var row = rowObject_(head, data[i]);
+    var rowTitle = sheetProductTitle_(row);
+    var rowId = "";
+    try {
+      rowId = extractProductId_(row).rawId || "";
+    } catch (err) {}
+    /* Tombstones take precedence over every sheet row: a deleted product
+       stays deleted even if a stale copy/seed row remains in Products. */
+    if (rowId && deletedSet[normalizeId_(rowId)]) {
+      report.skippedDeletedCount++;
+      continue;
+    }
     var inactiveReason = productInactiveReason_(row);
     if (inactiveReason) {
       report.skippedInactiveCount++;
       continue;
     }
     var ref = resolveProductRef_(row);
-    var rowTitle = sheetProductTitle_(row);
-    var rowId = "";
-    try {
-      rowId = extractProductId_(row).rawId || "";
-    } catch (err) {}
+    if (ref && deletedSet[normalizeId_(String(ref.id))]) {
+      report.skippedDeletedCount++;
+      continue;
+    }
     if (!ref) {
       report.rejectedCount++;
       if (rejectedSamples.length < 5) {
@@ -2058,6 +2640,11 @@ function readProductsReport_() {
     report.message =
       'The "' + info.sheetName + '" sheet has ' + report.rowCount +
       " row(s) but none passed catalogue validation (" + report.rejectedCount + " rejected).";
+  } else if (!result.length && report.skippedDeletedCount) {
+    report.reason = "all-rows-deleted";
+    report.message =
+      'The "' + info.sheetName + '" sheet has ' + report.rowCount +
+      " row(s) but all are tombstoned/deleted (" + report.skippedDeletedCount + " skipped).";
   } else if (!result.length && report.skippedInactiveCount) {
     report.reason = "all-rows-inactive";
     report.message =
@@ -2231,7 +2818,7 @@ function addProduct_(product) {
   });
 }
 
-function addProductUnlocked_(product) {
+function addProductUnlocked_(product, skipTombstoneCheck) {
   if (!product || typeof product !== "object" || Array.isArray(product)) {
     throw new Error("addProduct rejected (malformed product record).");
   }
@@ -2242,6 +2829,14 @@ function addProductUnlocked_(product) {
   var checked = validateProductRecord_(product, ref);
   if (!checked.ok) {
     throw new Error("addProduct rejected (" + checked.error + ").");
+  }
+  /* Deliberately distinct from "No product with id": the client must not
+     treat this as "missing row, fall back to addProduct". Deleted pieces are
+     restored explicitly from the Storage Vault instead. */
+  if (!skipTombstoneCheck && tombstoneFor_(TOMBSTONE_TYPE_.PRODUCT, ref.id)) {
+    throw new Error(
+      "Product id " + ref.id + " is deleted; restore it from Storage Vault first."
+    );
   }
   var sheet = ensureProductsSheet_();
   var record = buildProductRow_(checked.product);
@@ -2275,10 +2870,12 @@ function addProductUnlocked_(product) {
   if (existingRow) {
     sheet.getRange(existingRow, 1, 1, head.length).setValues([row]);
     SpreadsheetApp.flush();
+    bumpRevision_();
     return rowObject_(head, sheet.getRange(existingRow, 1, 1, head.length).getValues()[0]);
   }
   sheet.appendRow(row);
   SpreadsheetApp.flush();
+  bumpRevision_();
   return rowObject_(head, row);
 }
 
@@ -2296,12 +2893,16 @@ function deleteProduct_(id) {
     if (!ref) {
       throw new Error("deleteProduct rejected: product id is not addressable.");
     }
-    var sheet = requireProducts_();
-    var row = findProductRow_(sheet, ref.id);
-    if (!row) throw new Error("No product with id " + ref.id);
-    sheet.deleteRow(row);
-    SpreadsheetApp.flush();
-    return ref.id;
+    /* Do not create a Products tab just to delete nothing; a missing row or
+       missing tab still gets a persistent tombstone so it cannot resurrect. */
+    var sheet = productsSheet_();
+    var row = sheet ? findProductRow_(sheet, ref.id) : null;
+    if (row) {
+      sheet.deleteRow(row);
+      SpreadsheetApp.flush();
+    }
+    registerTombstone_(TOMBSTONE_TYPE_.PRODUCT, String(ref.id), "deleteProduct", row || "");
+    return String(ref.id);
   });
 }
 
@@ -2311,7 +2912,7 @@ function updateProduct_(product) {
   });
 }
 
-function updateProductUnlocked_(product) {
+function updateProductUnlocked_(product, skipTombstoneCheck) {
     if (!product || typeof product !== "object" || Array.isArray(product)) {
       throw new Error("updateProduct rejected (malformed product record).");
     }
@@ -2320,6 +2921,11 @@ function updateProductUnlocked_(product) {
       throw new Error("updateProduct rejected: product is not in the verified catalogue.");
     }
     var id = String(ref.id);
+    if (!skipTombstoneCheck && tombstoneFor_(TOMBSTONE_TYPE_.PRODUCT, id)) {
+      throw new Error(
+        "Product id " + id + " is deleted; restore it from Storage Vault first."
+      );
+    }
     var sheet = requireProducts_();
     var row = findProductRow_(sheet, id);
     if (!row) throw new Error("No product with id " + id);
@@ -2383,6 +2989,7 @@ function updateProductUnlocked_(product) {
       sheet.getRange(row, c + 1).setValue(safeSheetValue_(nextValue));
     }
     SpreadsheetApp.flush();
+    bumpRevision_();
     var values = sheet.getRange(row, 1, 1, writeHead.length).getValues()[0];
     return rowObject_(writeHead, values);
 }
@@ -2397,6 +3004,11 @@ function updateStock_(id, stock) {
     var parsed = parseCatalogueStock_(stock);
     if (!parsed.ok || parsed.value === null) {
       throw new Error("Stock must be an integer between 0 and 1000000.");
+    }
+    if (tombstoneFor_(TOMBSTONE_TYPE_.PRODUCT, ref.id)) {
+      throw new Error(
+        "Product id " + ref.id + " is deleted; restore it from Storage Vault first."
+      );
     }
     var sheet = requireProducts_();
     var row = findProductRow_(sheet, ref.id);
@@ -2424,6 +3036,8 @@ function updateStock_(id, stock) {
     ) {
       throw new Error("No stock column on the Products sheet.");
     }
+    SpreadsheetApp.flush();
+    bumpRevision_();
     return { id: ref.id, stock: parsed.value };
   });
 }
@@ -2449,41 +3063,59 @@ function seedOrSyncProducts_(payload, mode) {
     var added = [];
     var updated = [];
     var skippedExisting = [];
+    var skippedTombstoned = [];
     var rejected = [];
-    for (var i = 0; i < rows.length; i++) {
-      var row = rows[i];
-      var ref = resolveProductRef_(row);
-      if (!ref) {
-        rejected.push({
-          index: i,
-          id: row && typeof row === "object" ? extractProductId_(row).rawId || "" : "",
-          reason: "product is not in the verified catalogue",
-        });
-        continue;
-      }
-      var checked = validateProductRecord_(row, ref);
-      if (!checked.ok) {
-        rejected.push({
-          index: i,
-          id: String(ref.id),
-          reason: checked.error,
-        });
-        continue;
-      }
-      var canonical = checked.product;
-      var existingRow = findProductRow_(sheet, canonical.id);
-      if (existingRow) {
-        if (mode === "seed") {
-          skippedExisting.push(String(canonical.id));
+    var tombstoneList = readTombstones_();
+    var deletedSet = {};
+    var deletedIds = [];
+    for (var t = 0; t < tombstoneList.length; t++) {
+      if (tombstoneList[t].type !== TOMBSTONE_TYPE_.PRODUCT) continue;
+      deletedSet[tombstoneList[t].normalizedId] = true;
+      deletedIds.push(tombstoneList[t].recordId);
+    }
+    withBatchedRevision_(function () {
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var ref = resolveProductRef_(row);
+        if (!ref) {
+          rejected.push({
+            index: i,
+            id: row && typeof row === "object" ? extractProductId_(row).rawId || "" : "",
+            reason: "product is not in the verified catalogue",
+          });
           continue;
         }
-        updateProductUnlocked_(canonical);
-        updated.push(String(canonical.id));
-      } else {
-        addProductUnlocked_(canonical);
-        added.push(String(canonical.id));
+        var canonicalId = String(ref.id);
+        /* Tombstoned products are never resurrected by seed/sync; restore
+           them explicitly from Storage Vault instead. */
+        if (deletedSet[normalizeId_(canonicalId)]) {
+          skippedTombstoned.push(canonicalId);
+          continue;
+        }
+        var checked = validateProductRecord_(row, ref);
+        if (!checked.ok) {
+          rejected.push({
+            index: i,
+            id: canonicalId,
+            reason: checked.error,
+          });
+          continue;
+        }
+        var canonical = checked.product;
+        var existingRow = findProductRow_(sheet, canonical.id);
+        if (existingRow) {
+          if (mode === "seed") {
+            skippedExisting.push(canonicalId);
+            continue;
+          }
+          updateProductUnlocked_(canonical, true);
+          updated.push(canonicalId);
+        } else {
+          addProductUnlocked_(canonical, true);
+          added.push(canonicalId);
+        }
       }
-    }
+    });
     var result = {
       ok: true,
       mode: mode === "sync" ? "sync" : "seed",
@@ -2493,13 +3125,23 @@ function seedOrSyncProducts_(payload, mode) {
       addedCount: added.length,
       updatedCount: updated.length,
       skippedCount: skippedExisting.length,
+      skippedTombstonedCount: skippedTombstoned.length,
       rejectedCount: rejected.length,
       added: added,
       updated: updated,
       skippedExisting: skippedExisting,
+      skippedTombstoned: skippedTombstoned,
       rejected: rejected.slice(0, 20),
+      deletedIds: deletedIds,
+      revision: dataRevision_(),
     };
-    if (rejected.length && !added.length && !updated.length && !skippedExisting.length) {
+    if (
+      rejected.length &&
+      !added.length &&
+      !updated.length &&
+      !skippedExisting.length &&
+      !skippedTombstoned.length
+    ) {
       result.ok = false;
       result.reason = "all-rows-rejected";
       result.message = actionName + " rejected every supplied row.";
@@ -2508,6 +3150,7 @@ function seedOrSyncProducts_(payload, mode) {
       result.message =
         actionName + " completed: " + added.length + " added, " +
         updated.length + " updated, " + skippedExisting.length + " skipped, " +
+        skippedTombstoned.length + " tombstoned skipped, " +
         rejected.length + " rejected.";
     }
     return result;
@@ -2647,6 +3290,13 @@ function recordProductBackup_(payload) {
     var productTitle = String(
       pick_(snap, ["productTitle", "product_title", "Product Title"], product.title !== undefined ? product.title : "")
     ).trim();
+    if (!productId) {
+      throw new Error("recordProductBackup requires a product id.");
+    }
+    var backupJunkReason = sheetsJunkReason_(product);
+    if (backupJunkReason) {
+      throw new Error("recordProductBackup rejected (" + backupJunkReason + ").");
+    }
     var snapshotId = String(
       pick_(snap, ["snapshotId", "snapshot_id", "Snapshot ID"], pick_(payload, ["snapshotId", "snapshot_id"], ""))
     ).trim();
@@ -2684,6 +3334,7 @@ function recordProductBackup_(payload) {
     record["Schema Version"] = schemaVersion;
     appendByHeaders_(sheet, record);
     SpreadsheetApp.flush();
+    bumpRevision_();
     var lastRow = findRowBy_(sheet, "Snapshot ID", snapshotId);
     if (lastRow) {
       return backupRowToSnapshot_(
@@ -2736,6 +3387,11 @@ function verifyProduct_(payload) {
   if (!raw) throw new Error("verifyProduct needs an id.");
   var ref = resolveProductRefById_(raw);
   if (!ref) throw new Error("verifyProduct rejected: product id is not addressable.");
+  /* Tombstoned products are absent by definition; keep the canonical
+     "No product with id" message so delete-absence verification succeeds. */
+  if (tombstoneFor_(TOMBSTONE_TYPE_.PRODUCT, ref.id)) {
+    throw new Error("No product with id " + ref.id);
+  }
   var sheet = productsSheet_();
   if (!sheet) throw new Error("No product with id " + ref.id);
   var row = findProductRow_(sheet, ref.id);
@@ -2781,42 +3437,113 @@ function restoreProductBackup_(payload) {
     if (!checked.ok) {
       throw new Error("Backup snapshot failed validation (" + checked.error + ").");
     }
-    var canonical = checked.product;
-    var productsSheet = ensureProductsSheet_();
-    var record = buildProductRow_(canonical);
-    var extras = ["Type", "Badge", "Stock", "Out Of Stock", "Images"];
-    for (var i = 0; i < extras.length; i++) {
-      var extraValue = record[extras[i]];
-      if (extraValue === undefined || extraValue === null || extraValue === "") continue;
-      ensureProductColumn_(productsSheet, extras[i]);
-    }
-    var writeHead = headers_(productsSheet);
-    if (!writeHead.length) {
-      ensureProductHeaders_(productsSheet);
-      writeHead = headers_(productsSheet);
-    }
-    var valuesRow = productRowValuesForHeaders_(canonical, writeHead);
-    var existingRow = findProductRow_(productsSheet, canonical.id);
-    if (existingRow) {
-      productsSheet.getRange(existingRow, 1, 1, writeHead.length).setValues([valuesRow]);
-    } else {
-      productsSheet.appendRow(valuesRow);
-      existingRow = productsSheet.getLastRow();
-    }
-    SpreadsheetApp.flush();
-    var storedRow = rowObject_(
-      writeHead,
-      productsSheet.getRange(existingRow, 1, 1, writeHead.length).getValues()[0]
-    );
-    var verifiedStored = validateProductRecord_(storedRow, ref);
-    if (!verifiedStored.ok) {
-      throw new Error(
-        "Restored product failed persistence verification (" + verifiedStored.error + ")."
-      );
+    var verifiedProduct = writeRestoredProductRow_(checked.product, ref);
+    /* Explicit admin restore is the only path that clears a product
+       tombstone. The live row is already written and verified before the
+       tombstone is lifted, so a crash mid-restore can never expose a
+       half-restored product. */
+    if (!clearTombstone_(TOMBSTONE_TYPE_.PRODUCT, String(verifiedProduct.id))) {
+      bumpRevision_();
     }
     return {
       snapshotId: snapshotId,
-      product: verifiedStored.product,
+      product: verifiedProduct,
+    };
+  });
+}
+
+/* Writes a validated catalogue product into the live Products tab (upsert by
+   id) and verifies the persisted row through the same schema/allowlist gate.
+   Caller must hold the script lock and clear the product tombstone only after
+   this succeeds. */
+function writeRestoredProductRow_(canonical, ref) {
+  var productsSheet = ensureProductsSheet_();
+  var record = buildProductRow_(canonical);
+  var extras = ["Type", "Badge", "Stock", "Out Of Stock", "Images"];
+  for (var i = 0; i < extras.length; i++) {
+    var extraValue = record[extras[i]];
+    if (extraValue === undefined || extraValue === null || extraValue === "") continue;
+    ensureProductColumn_(productsSheet, extras[i]);
+  }
+  var writeHead = headers_(productsSheet);
+  if (!writeHead.length) {
+    ensureProductHeaders_(productsSheet);
+    writeHead = headers_(productsSheet);
+  }
+  var valuesRow = productRowValuesForHeaders_(canonical, writeHead);
+  var existingRow = findProductRow_(productsSheet, canonical.id);
+  if (existingRow) {
+    productsSheet.getRange(existingRow, 1, 1, writeHead.length).setValues([valuesRow]);
+  } else {
+    productsSheet.appendRow(valuesRow);
+    existingRow = productsSheet.getLastRow();
+  }
+  SpreadsheetApp.flush();
+  var storedRow = rowObject_(
+    writeHead,
+    productsSheet.getRange(existingRow, 1, 1, writeHead.length).getValues()[0]
+  );
+  var verifiedStored = validateProductRecord_(storedRow, ref);
+  if (!verifiedStored.ok) {
+    throw new Error(
+      "Restored product failed persistence verification (" + verifiedStored.error + ")."
+    );
+  }
+  return verifiedStored.product;
+}
+
+/* Direct admin restore (Recycle Bin / Storage Vault): atomically upserts the
+   supplied verified product payload into the live Products tab, verifies the
+   persisted row, then clears the product tombstone. When given a snapshotId
+   (or nested snapshot) it delegates to the immutable server backup vault. */
+function restoreProduct_(payload) {
+  payload = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+  var snapshotId = String(
+    pick_(payload, ["snapshotId", "snapshot_id", "Snapshot ID"], "") || ""
+  ).trim();
+  var nestedSnapshot =
+    payload.snapshot && typeof payload.snapshot === "object" && !Array.isArray(payload.snapshot)
+      ? payload.snapshot
+      : null;
+  if (snapshotId || nestedSnapshot) {
+    return restoreProductBackup_(payload);
+  }
+  return withLock_(function () {
+    var product =
+      payload.product && typeof payload.product === "object" && !Array.isArray(payload.product)
+        ? payload.product
+        : null;
+    if (!product) {
+      /* Flat payload: copy only the product fields so unrelated action/auth
+         keys can never leak into the row. */
+      product = {};
+      var copyKeys = [
+        "id", "productId", "product_id", "Product ID", "title", "Title",
+        "price", "Price", "category", "Category", "type", "Type",
+        "image", "Image", "images", "Images", "description", "Description",
+        "badge", "Badge", "stock", "Stock", "outOfStock", "Out Of Stock",
+        "dateAdded", "Date Added",
+      ];
+      for (var k = 0; k < copyKeys.length; k++) {
+        var ck = copyKeys[k];
+        if (payload[ck] !== undefined) product[ck] = payload[ck];
+      }
+    }
+    var ref = resolveProductRef_(product);
+    if (!ref) {
+      throw new Error("restoreProduct rejected: product is not in the verified catalogue.");
+    }
+    var checked = validateProductRecord_(product, ref);
+    if (!checked.ok) {
+      throw new Error("restoreProduct rejected (" + checked.error + ").");
+    }
+    var verifiedProduct = writeRestoredProductRow_(checked.product, ref);
+    var cleared = clearTombstone_(TOMBSTONE_TYPE_.PRODUCT, String(verifiedProduct.id));
+    if (!cleared) bumpRevision_();
+    return {
+      snapshotId: "",
+      product: verifiedProduct,
+      restoredFrom: "product-payload",
     };
   });
 }
