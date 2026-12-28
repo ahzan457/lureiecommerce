@@ -2153,7 +2153,8 @@
          session flag must be present. A hand-edited localStorage preview flag
          (or the old dev-mode client flag) is never sufficient. Every admin
          read/write is independently re-checked by Code.gs against a valid,
-         unexpired server token signed with ADMIN_API_KEY in Script Properties. */
+         unexpired server token signed with the server signing key stored in
+         Script Properties. */
       const backend = window.LureiBackend || null;
       const backendReady = !!(backend && typeof backend.fetchOrders === "function" && backend.isConfigured());
       const ADMIN_SESSION_KEY = "adminLoggedIn";

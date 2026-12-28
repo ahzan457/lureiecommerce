@@ -30,7 +30,7 @@ const https = require("https");
 const http = require("http");
 
 const UPSTREAM_URL =
-  "https://script.google.com/macros/s/AKfycbzNM1_yMCIVpg-IuVMKS0AkfFslg3jeKm6ZtdOSZr8BajSscuhxX9DRmrHhP359zyQ3/exec";
+  "https://script.google.com/macros/s/AKfycbyDQJa5eiimTNEDoDsuSpLvwDVJzLorWDyYoee9yvPi8qOJ2GVm89rA3OShjFCfY5S4/exec";
 const CANONICAL_UPSTREAM = new URL(UPSTREAM_URL);
 
 const UPSTREAM_ALLOWED_HOSTS = new Set(["script.google.com"]);
@@ -57,6 +57,8 @@ const ALLOWED_ACTIONS = new Set([
   "listProductBackups",
   "verifyProduct",
   "restoreProductBackup",
+  "seedProducts",
+  "syncProducts",
 ]);
 
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;

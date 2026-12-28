@@ -25,7 +25,7 @@
   /* Deployed Google Apps Script Web App (Deploy > New deployment > Web app,
      Execute as: Me, Who has access: Anyone).
      Keep the trailing /exec - the /dev URL only works while you are editing. */
-  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbzNM1_yMCIVpg-IuVMKS0AkfFslg3jeKm6ZtdOSZr8BajSscuhxX9DRmrHhP359zyQ3/exec";
+  const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyDQJa5eiimTNEDoDsuSpLvwDVJzLorWDyYoee9yvPi8qOJ2GVm89rA3OShjFCfY5S4/exec";
 
   /* Admin credentials are never bundled in client code. The operator signs in
      through the Apps Script "signIn" action, which returns a short-lived
@@ -920,9 +920,10 @@
       clearAdminSessionState();
     },
 
-    /* Public signIn call: verifies ADMIN_EMAIL/ADMIN_PASSWORD server-side and
-       requires the server to return its short-lived signed runtime token.
-       Only after a token arrives do we raise the admin flag + session detail. */
+    /* Public signIn call: the server verifies the operator login against its
+       configured credentials and requires it to return a short-lived signed
+       runtime token. Only after a token arrives do we raise the admin flag +
+       session detail. */
     signIn: async (email, password) => {
       if (!gasConfigured()) {
         throw makeCodedError("APPS_SCRIPT_URL is not configured.", "CONFIG");
@@ -968,7 +969,7 @@
     },
 
     /* Server-verified session probe. Used by the dashboard to catch a revoked
-       or rotated ADMIN_API_KEY before showing stale data. */
+       or rotated server signing key before showing stale data. */
     health: async () => {
       if (!gasConfigured()) throw makeCodedError("APPS_SCRIPT_URL not configured.", "CONFIG");
       if (!readAdminToken()) throw makeCodedError("Admin sign-in required.", "AUTH");
@@ -1038,11 +1039,58 @@
       return { ok: true, confirmed: true, response: confirmed };
     },
 
-    /** Public: this is the catalogue the storefront renders from. */
+    /** Public: this is the catalogue the storefront renders from.
+        Returns the raw payload + explicit-empty metadata so a verified 0-row
+        Products sheet is distinguishable from transport/auth/parse failures. */
+    fetchProductsResult: async () => {
+      if (!gasConfigured()) throw new Error("APPS_SCRIPT_URL not configured");
+      const data = unwrapGas(await gasRequest("products"));
+      if (
+        !data ||
+        typeof data !== "object" ||
+        Array.isArray(data) ||
+        !Array.isArray(data.products)
+      ) {
+        throw makeCodedError(
+          "Sheets API returned a malformed catalogue response (missing products array).",
+          "API"
+        );
+      }
+      const rows = data.products;
+      return {
+        products: rows,
+        explicitEmpty: rows.length === 0,
+        meta: {
+          sheetName: typeof data.sheetName === "string" ? data.sheetName : "",
+          rowCount:
+            data.rowCount !== undefined && isFinite(Number(data.rowCount))
+              ? Number(data.rowCount)
+              : rows.length,
+          usableCount:
+            data.usableCount !== undefined && isFinite(Number(data.usableCount))
+              ? Number(data.usableCount)
+              : rows.length,
+          rejectedCount: Number(data.rejectedCount) || 0,
+          skippedInactiveCount: Number(data.skippedInactiveCount) || 0,
+          rejectedSamples: Array.isArray(data.rejectedSamples)
+            ? data.rejectedSamples.slice(0, 5)
+            : [],
+          reason: typeof data.reason === "string" ? data.reason : "",
+          message: typeof data.message === "string" ? data.message : "",
+        },
+      };
+    },
+
     fetchProducts: async () => {
       if (!gasConfigured()) throw new Error("APPS_SCRIPT_URL not configured");
       const data = unwrapGas(await gasRequest("products"));
-      return Array.isArray(data.products) ? data.products : [];
+      if (!data || typeof data !== "object" || Array.isArray(data) || !Array.isArray(data.products)) {
+        throw makeCodedError(
+          "Sheets API returned a malformed catalogue response (missing products array).",
+          "API"
+        );
+      }
+      return data.products;
     },
 
     /* Admin-only read: orders carry customer PII, so a runtime token is
@@ -1150,6 +1198,18 @@
     addProduct: (product) => gasRequest("addProduct", { product }, true),
     updateProduct: (product) => gasRequest("updateProduct", { product }, true),
     updateStock: (id, stock) => gasRequest("updateStock", { id, stock }, true),
+
+    /* Explicit admin-only catalogue seed/sync helpers. With no argument the
+       server uses its verified 50-row catalogue; supplied rows are validated
+       server-side before any write. Never called automatically at boot. */
+    seedProducts: (products) => {
+      const payload = Array.isArray(products) ? { products } : {};
+      return gasRequest("seedProducts", payload, true);
+    },
+    syncProducts: (products) => {
+      const payload = Array.isArray(products) ? { products } : {};
+      return gasRequest("syncProducts", payload, true);
+    },
 
     /* Recycle-bin Permanent Delete: removes the product's row from the
        "Products" tab by Product ID. Idempotent like deleteOrder — a "No
@@ -3711,6 +3771,7 @@
          row lacks (most importantly a valid cached photo/gallery). */
       var RECOVERY_LAYER = {
         vault: 10,
+        backupVault: 20,
         registry: 30,
         cache: 40,
         active: 60,
@@ -3858,6 +3919,14 @@
          survive a sweep even when every other cache is empty. */
       readVerifiedBase().forEach(function (product) {
         consider(product, "verified vault", RECOVERY_LAYER.vault);
+      });
+      /* Local Storage Vault snapshots are an immutable recovery layer below
+         the verified/admin/active layers. Newest snapshots are considered
+         first; tombstones, recycle-bin and purge filters in consider() still
+         block any deleted/purged item from being resurrected. */
+      readBackupVault().slice().reverse().forEach(function (snapshot) {
+        if (!snapshot || !isPlainProduct(snapshot.product)) return;
+        consider(snapshot.product, "backup vault", RECOVERY_LAYER.backupVault);
       });
       readAdminNew().forEach(function (product) {
         consider(product, "admin registry", RECOVERY_LAYER.registry);
@@ -8277,12 +8346,28 @@ var onGridClick = function (event) {
 
   var mount = function (options) {
     var force = !!(options && options.force);
+    var rebuild = !!(options && options.rebuild);
+    var isCleanlyMounted = function () {
+      return !!(
+        mounted &&
+        observer &&
+        barEl &&
+        barEl.parentNode &&
+        barEl.isConnected !== false &&
+        grid &&
+        grid.parentNode &&
+        grid.isConnected !== false
+      );
+    };
 
-    /* A forced mount tears the old editor down first, so the dashboard
-       hand-off always produces brand-new inline price editors, stock toggles
-       and an ADD NEW PRODUCT modal - even when the page was restored from
-       bfcache with stale chrome still attached. */
+    /* A forced mount aimed at a stale/broken/DOM-missing editor tears the old
+       chrome down and rebuilds it fresh. When the editor is already cleanly
+       mounted in this document, force is idempotent: repeated bootstrap calls
+       (DOMContentLoaded + collections.html + dashboard hand-off) must not
+       churn observers or rebuild the storefront mid-edit. bfcache restore
+       passes { force:true, rebuild:true } to explicitly rebuild. */
     if (force) {
+      if (isCleanlyMounted() && !rebuild) return true;
       teardown();
     } else if (mounted) {
       /* Guard against a second call: wiring twice would append a second bar,
@@ -8409,7 +8494,7 @@ var onGridClick = function (event) {
      normal initial pageshow is already covered by the DOMContentLoaded path. */
   if (typeof window !== "undefined" && window.addEventListener) {
     window.addEventListener("pageshow", function (event) {
-      startFromEditUrl(event && event.persisted ? { force: true } : undefined);
+      startFromEditUrl(event && event.persisted ? { force: true, rebuild: true } : undefined);
     });
   }
 
@@ -8700,13 +8785,10 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     }
     if (!rows.length) return [];
 
-    const pick = (...values) => {
-      for (let i = 0; i < values.length; i++) {
-        const value = values[i];
-        if (value !== null && value !== undefined && value !== "") return value;
-      }
-      return null;
-    };
+    const normalizeKey = (value) =>
+      String(value || "")
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, "");
 
     let activeRemoved = [];
     try {
@@ -8717,24 +8799,100 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     const blockState =
       typeof api.makeBlockState === "function" ? api.makeBlockState(activeRemoved) : null;
 
+    const INACTIVE_VALUES = {
+      inactive: true, disabled: true, deactivated: true, archived: true,
+      deleted: true, removed: true, hidden: true, draft: true, trash: true,
+      trashed: true, unpublished: true, private: true, "0": true, no: true,
+      false: true, off: true,
+    };
+    const STATUS_KEYS = [
+      "status", "active", "enabled", "visible", "published", "state", "availability",
+    ];
+    const FLAG_KEYS = [
+      "archived", "isarchived", "archivedat", "deleted", "isdeleted", "deletedat",
+      "removed", "isremoved", "hidden", "ishidden", "draft", "isdraft",
+      "trash", "trashed", "istrashed",
+    ];
+    const isInactiveRow = (row) => {
+      const keys = Object.keys(row);
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const norm = normalizeKey(key);
+        const raw = row[key];
+        if (STATUS_KEYS.indexOf(norm) !== -1) {
+          if (raw === false || raw === 0) return true;
+          if (typeof raw === "string") {
+            const lower = raw.trim().toLowerCase();
+            if (lower && INACTIVE_VALUES[lower]) return true;
+          }
+        }
+        if (FLAG_KEYS.indexOf(norm) !== -1) {
+          if (raw === true || raw === 1) return true;
+          if (typeof raw === "string") {
+            const lower = raw.trim().toLowerCase();
+            if (
+              lower &&
+              (lower === "true" || lower === "yes" || lower === "1" || INACTIVE_VALUES[lower])
+            ) {
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    };
+
     const products = [];
     const seenIds = {};
     const seenTitles = {};
 
     rows.forEach((row) => {
       if (!row || typeof row !== "object" || Array.isArray(row)) return;
+      if (isInactiveRow(row)) return;
 
-      /* Accept both legacy lowercase spellings and the canonical Title Case
-         headers from the "Products" tab (Product ID / Title / Price /
-         Category / Image / Description / Date Added / Images). */
-      const rawTitle = pick(row.title, row.name, row["Product Name"], row["Title"]);
+      /* Accept legacy lowercase spellings, canonical Title Case headers and
+         the flexible aliases supported by Code.gs (SKU, Name, Price AED,
+         Image URL, etc.). Key lookup is case/punctuation-insensitive. */
+      const map = Object.create(null);
+      const keys = Object.keys(row);
+      for (let i = 0; i < keys.length; i++) {
+        const nk = normalizeKey(keys[i]);
+        if (!nk) continue;
+        const value = row[keys[i]];
+        const current = map[nk];
+        const currentBlank =
+          current === null || current === undefined || current === "";
+        if (currentBlank && value !== null && value !== undefined && value !== "") {
+          map[nk] = value;
+        } else if (!(nk in map)) {
+          map[nk] = value;
+        }
+      }
+      const get = (...names) => {
+        for (let i = 0; i < names.length; i++) {
+          const value = row[names[i]];
+          if (value !== null && value !== undefined && value !== "") return value;
+        }
+        for (let i = 0; i < names.length; i++) {
+          const value = map[normalizeKey(names[i])];
+          if (value !== null && value !== undefined && value !== "") return value;
+        }
+        return null;
+      };
+
+      const rawTitle = get("title", "name", "Product Name", "ProductTitle", "Product Title");
       const title = rawTitle === null ? "" : String(rawTitle).trim();
-      const rawPrimary = pick(
-        row.image,
-        row.img,
-        row.image_url,
-        row["Image URL"],
-        row["Image"]
+      const rawPrimary = get(
+        "image",
+        "img",
+        "image_url",
+        "imageUrl",
+        "Image URL",
+        "photo",
+        "picture",
+        "Image",
+        "mainImage",
+        "thumbnail"
       );
       let primaryValue = rawPrimary;
       if (Array.isArray(rawPrimary)) {
@@ -8755,10 +8913,7 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
           if (entry && gallery.indexOf(entry) === -1) gallery.push(entry);
         });
       };
-      addGallery(row.images);
-      addGallery(row.Images);
-      addGallery(row.gallery);
-      addGallery(row.Gallery);
+      addGallery(get("images", "Images", "gallery", "Gallery"));
       if (!image && gallery.length) image = gallery[0];
       if (image) {
         const existing = gallery.indexOf(image);
@@ -8766,47 +8921,44 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
         gallery.unshift(image);
       }
 
-      const rawStock = pick(
-        row.stockCount,
-        row.stock,
-        row.Stock,
-        row["Stock Count"],
-        row["Stock"],
-        row.quantity,
-        row.Quantity
+      const rawStock = get(
+        "stockCount",
+        "stock",
+        "Stock Count",
+        "Stock",
+        "quantity",
+        "Quantity",
+        "qty",
+        "inventory"
       );
-      const rawOutOfStock = pick(
-        row.outOfStock,
-        row["Out Of Stock"],
-        row["Out of Stock"],
-        row.OutOfStock,
-        row.out_of_stock
+      const rawOutOfStock = get(
+        "outOfStock",
+        "Out Of Stock",
+        "Out of Stock",
+        "OutOfStock",
+        "out_of_stock"
       );
       const normalized = {
-        id: pick(row.id, row.ID, row.product_id, row["Product ID"], row["ID"]),
+        id: get("id", "ID", "product_id", "Product ID", "ProductID", "productId", "SKU", "sku", "product_sku", "Product SKU"),
         title: title,
-        price: pick(row.price, row.Price, row["Price (AED)"], row["Price"]),
-        category: pick(row.category, row.filter, row["Category"]),
-        type: pick(row.type, row.kind, row["Type"]),
+        price: get("price", "Price", "Price (AED)", "Price AED", "priceAED", "AED", "amount", "Amount", "cost"),
+        category: get("category", "Category", "filter", "Filter", "collection"),
+        type: get("type", "Type", "kind", "productType"),
         image: image,
         images: gallery,
-        description: pick(
-          row.description,
-          row.Description,
-          row.desc,
-          row["Description"]
-        ),
-        badge: pick(row.badge, row.tag, row.Badge, row["Badge"]),
+        description: get("description", "Description", "desc", "details"),
+        badge: get("badge", "Badge", "tag", "Tag"),
         stock: rawStock === null ? null : rawStock,
         outOfStock:
           rawOutOfStock === true ||
           /^true$/i.test(String(rawOutOfStock || "").trim()),
-        dateAdded: pick(
-          row.dateAdded,
-          row.Added,
-          row.added,
-          row["Date Added"],
-          row.date_added
+        dateAdded: get(
+          "dateAdded",
+          "Added",
+          "added",
+          "Date Added",
+          "date_added",
+          "createdAt"
         ),
       };
 
@@ -11898,12 +12050,42 @@ Thank you!`;
   /* Goes through the shared backend client rather than building its own URL, so
      there is a single place that knows the Apps Script action contract. */
   const fetchFromSheets = async () => {
-    const raw = await window.LureiBackend.fetchProducts();
-    const products = normalizeProducts(raw);
-    if (!products.length) {
-      throw new Error("Sheets API returned no usable products.");
+    const result = await window.LureiBackend.fetchProductsResult();
+    const rawRows = Array.isArray(result.products) ? result.products : [];
+    const meta = result.meta || {};
+    const products = normalizeProducts(rawRows);
+    /* A verified 0-row Products sheet answers {"products":[]} with HTTP 200.
+       That is an explicit empty catalogue, not a transport failure: the
+       storefront keeps its verified local catalogue silently. Only rows that
+       exist but fail validation/inactive filtering still fail closed. */
+    const explicitEmpty = !!result.explicitEmpty && rawRows.length === 0;
+    if (!products.length && !explicitEmpty) {
+      let message = "Sheets API returned no usable products.";
+      const parts = [];
+      if (meta.reason) parts.push(String(meta.reason));
+      if (meta.message) parts.push(String(meta.message));
+      if (meta.sheetName) parts.push('sheet "' + meta.sheetName + '"');
+      if (meta.rowCount !== undefined) parts.push("rows=" + meta.rowCount);
+      if (meta.rejectedCount) parts.push("rejected=" + meta.rejectedCount);
+      if (meta.skippedInactiveCount) {
+        parts.push("inactive=" + meta.skippedInactiveCount);
+      }
+      if (Array.isArray(meta.rejectedSamples) && meta.rejectedSamples.length) {
+        const sample = meta.rejectedSamples[0] || {};
+        const sampleText = [
+          sample.row !== undefined ? "row " + sample.row : "",
+          sample.id ? "id " + sample.id : "",
+          sample.title ? '"' + sample.title + '"' : "",
+          sample.reason ? String(sample.reason) : "",
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (sampleText) parts.push("first rejection: " + sampleText);
+      }
+      if (parts.length) message += " (" + parts.join("; ") + ")";
+      throw new Error(message);
     }
-    return products;
+    return { products, explicitEmpty, meta };
   };
 
   const CATALOGUE_LOAD_BANNER_ID = "lurei-catalogue-load-banner";
@@ -12090,9 +12272,24 @@ Thank you!`;
       if (liveLoadInFlight) return liveLoadInFlight;
       liveLoadInFlight = (async () => {
         try {
-          const live = await fetchFromSheets();
-          if (!live || !live.length) {
-            throw new Error("Sheets API returned no usable products.");
+          const result = await fetchFromSheets();
+          const live = Array.isArray(result.products) ? result.products : [];
+          const meta = result.meta || {};
+          if (result.explicitEmpty) {
+            /* Verified empty Products sheet: keep the last verified local
+               catalogue, clear any stale failure banner, no error toast. */
+            dismissCatalogueLoadBanner();
+            window.LureiDebug.log(
+              "LUREÍ Products sheet is empty; keeping verified local catalogue."
+            );
+            try {
+              window.dispatchEvent(
+                new CustomEvent("lurei-catalogue-live-updated", {
+                  detail: { count: 0, explicitEmpty: true, meta: meta },
+                })
+              );
+            } catch (dispatchError) {}
+            return { ok: true, count: 0, explicitEmpty: true, meta: meta };
           }
           /* Merge the live Sheet over the current defaults so built-in and
              recovered pieces are never dropped, purged rows (already filtered
@@ -12100,11 +12297,10 @@ Thank you!`;
              survive a blank/truncated Sheets image cell. */
           currentDefaults = mergeCatalogueDefaults(currentDefaults, live);
           if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
+            /* setDefaults notifies subscribers synchronously, which re-renders
+               the storefront; admin pages re-read from the event below. */
             catalogueStore.setDefaults(currentDefaults);
-          }
-          /* The storefront subscriber above re-renders; admin pages re-read
-             the store from the live-updated event below. */
-          if (isStorefront) {
+          } else if (isStorefront) {
             applyCatalogue(currentDefaults);
           }
           dismissCatalogueLoadBanner();
@@ -12112,11 +12308,11 @@ Thank you!`;
           try {
             window.dispatchEvent(
               new CustomEvent("lurei-catalogue-live-updated", {
-                detail: { count: live.length },
+                detail: { count: live.length, explicitEmpty: false, meta: meta },
               })
             );
           } catch (dispatchError) {}
-          return { ok: true, count: live.length };
+          return { ok: true, count: live.length, explicitEmpty: false, meta: meta };
         } catch (error) {
           const detail = (error && error.message) || String(error || "Unknown error");
           const message =
@@ -12660,9 +12856,9 @@ Thank you!`;
     }
 
     /* Admin Access form — authenticates against the Apps Script signIn action.
-       No credentials live in client code: the server verifies ADMIN_EMAIL /
-       ADMIN_PASSWORD and returns the runtime admin token, which the storefront
-       only stores after success. Failure leaves the shopper view untouched. */
+       No credentials live in client code: the server verifies the operator
+       login and returns the runtime admin token, which the storefront only
+       stores after success. Failure leaves the shopper view untouched. */
     if (adminForm) {
       let adminSignInBusy = false;
       adminForm.addEventListener("submit", async (e) => {
