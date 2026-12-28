@@ -2078,7 +2078,7 @@
             <div class="panel__head">
               <div>
                 <h2 class="panel__title">Immutable Backup Vault</h2>
-                <p class="panel__hint" id="vault-backup-hint">Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup.</p>
+                <p class="panel__hint" id="vault-backup-hint">Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit admin Permanent Delete removes one from Storage Vault and the server Product Backups tab.</p>
               </div>
             </div>
             <div class="table-wrap">
@@ -2100,7 +2100,7 @@
                 <svg viewBox="0 0 24 24"><path d="M12 3v11"></path><path d="M7.5 10 12 14.5 16.5 10"></path><path d="M4 20h16"></path></svg>
               </div>
               <p class="empty__title">No backup snapshots yet</p>
-              <p class="empty__text">Add, edit, remove or mark a product OUT OF STOCK from the storefront editor to capture its first immutable snapshot here.</p>
+              <p class="empty__text">Add, edit, remove or mark a product OUT OF STOCK from the storefront editor to capture its first immutable snapshot here. Snapshots can be restored to the live catalogue or permanently deleted only from this panel.</p>
             </div>
           </div>
 
@@ -2421,6 +2421,7 @@
           requestedDeliveryDate: String(
             order.requestedDeliveryDate || order.requested_delivery_date || ""
           ),
+          currencyAtOrder: String(order.currencyAtOrder || order.currency_at_order || ""),
           items,
           totalAED: parseAmount(
             order.totalAED != null ? order.totalAED
@@ -3482,10 +3483,11 @@
          live array is therefore all it takes to change the board, and the
          Monthly Report log is the only place a sale becomes revenue.
 
-         Delete is deliberately silent about the log. A test order that is
-         deleted leaves nothing behind - no log entry, no revenue, no count on
-         any chart - so cleaning up a mistaken order cannot quietly flatter the
-         figures later. */
+         Both "Add to Monthly Report" and "Delete Order" archive a full Order
+         Snapshot into the Monthly Report/history before clearing the live row,
+         so neither path can silently lose an order. From the Monthly Report an
+         admin can Restore the snapshot back to Live Orders or Permanently
+         Delete it (which tombstones both copies so it never resurrects). */
       const reportButtonHTML = (order) =>
         '<button class="row-action row-action--confirm" type="button" data-report-id="' + escapeHTML(order.orderId) + '" ' +
         'aria-label="Add order ' + escapeHTML(order.orderId) +
@@ -3497,22 +3499,28 @@
       const deleteButtonHTML = (order) =>
         '<button class="row-action row-action--delete" type="button" data-delete-id="' + escapeHTML(order.orderId) + '" ' +
         'aria-label="Delete order ' + escapeHTML(order.orderId) +
-        ' without recording it as revenue">' +
+        ' from Live Orders and archive a restorable snapshot in the Monthly Report">' +
         '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14"></path><path d="M9 7V5h6v2"></path>' +
         '<path d="M7 7l1 13h8l1-13"></path><path d="M11 11v5M13 11v5"></path></svg>' +
         "Delete Order</button>";
 
-      /* The log's own delete. Deliberately a different class and a different
-         dataset attribute from the board's "Delete Order": the two remove
-         opposite things. This one takes AED back out of confirmed revenue, so
-         it has to be told apart from the next row's action as well. */
+      /* The log's own actions. Deliberately different classes and dataset
+         attributes from the board's buttons: Restore writes the snapshot back
+         to Live Orders and clears its tombstone, while Permanent Delete takes
+         the amount out of confirmed revenue and tombstones both records. */
+      const logRestoreButtonHTML = (entry) =>
+        '<button class="row-action row-action--confirm" type="button" data-log-restore-id="' + escapeHTML(entry.orderId) + '" ' +
+        'aria-label="Restore archived order ' + escapeHTML(entry.orderId) + ' to Live Orders">' +
+        '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.3-5.6"></path><path d="M4 4v5h5"></path></svg>' +
+        "Restore</button>";
+
       const logDeleteButtonHTML = (entry) =>
         '<button class="row-action row-action--delete" type="button" data-log-delete-id="' + escapeHTML(entry.orderId) + '" ' +
-        'aria-label="Delete confirmed order ' + escapeHTML(entry.orderId) +
+        'aria-label="Permanently delete archived order ' + escapeHTML(entry.orderId) +
         ' and subtract ' + formatAED(entry.totalAED) + ' from revenue">' +
         '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14"></path><path d="M9 7V5h6v2"></path>' +
         '<path d="M7 7l1 13h8l1-13"></path><path d="M11 11v5M13 11v5"></path></svg>' +
-        "Delete</button>";
+        "Permanent Delete</button>";
 
       /* Re-inserts a rolled-back order at the slot it came from. The live list is
          oldest-first, so appending instead would float the restored order to the
@@ -3627,21 +3635,17 @@
           });
       };
 
-      /* Removes the order outright and touches nothing else. The Monthly Report is
-         never written to and never read from here, which is the whole point: a
-         deleted test order must not resurface in a later month's report.
+      /* Deletes an order from Live Orders only after filing its full snapshot
+         into the Monthly Report/history. The snapshot stays restorable (or can
+         be permanently deleted) from the Monthly Report; nothing is ever
+         dropped silently.
 
          Multi-tab purge: the order leaves the in-memory list (backendOrders,
          the single allOrders source renderAll reads) and renderAll() repaints
          Overview recent orders, the Orders table AND the Monthly Report in one
-         pass — whichever tab the delete came from. The Sheet DELETE follows
-         with one automatic 1s retry on lock/transient errors, then a silent
-         re-fetch reconciles with the Sheet instead of trusting the optimistic
-         removal. A real refusal rolls the row back into its exact slot.
-
-         Like the filing path it re-renders before the database round trip, and
-         puts the row back if the server refuses - a 401/403 from the RLS policy
-         is a real refusal and cannot be reported as a successful delete. */
+         pass — whichever tab the delete came from. The archive push and Sheet
+         DELETE follow, then a silent re-fetch reconciles with the Sheet. A
+         real refusal rolls both the live row and the archive entry back. */
       const deleteOrderForGood = (orderId) => {
         orderId = String(orderId === undefined || orderId === null ? "" : orderId).trim();
         const orders = readOrders();
@@ -3655,6 +3659,14 @@
 
         if (backendReady && (!backend || typeof backend.deleteOrder !== "function")) {
           showToast("This build cannot delete orders from the database.");
+          return Promise.resolve(false);
+        }
+
+        /* Filed before the live row leaves, exactly like Add to Monthly
+           Report, so the snapshot is never lost if the delete is refused. */
+        const filed = addArchivedOrder(target);
+        if (!filed) {
+          showToast("Could not archive this order in the Monthly Report. Nothing was deleted.");
           return Promise.resolve(false);
         }
 
@@ -3672,12 +3684,21 @@
         renderAll();
 
         if (!backendReady) {
-          showToast("Order deleted successfully");
+          showToast("Order archived in the Monthly Report and removed from Live Orders.");
           return Promise.resolve(true);
         }
 
-        return withSyncRetry(() => backend
-          .deleteOrder(target.orderId))
+        let archivePushSucceeded = false;
+        return filed.pushed
+          .then((pushed) => {
+            archivePushSucceeded = pushed === true;
+            if (!archivePushSucceeded) {
+              const message =
+                "Order " + orderId + " is archived locally but its Monthly Report sync failed. It will retry on refresh.";
+              showDashboardError(message, "report-pending");
+            }
+            return withSyncRetry(() => backend.deleteOrder(target.orderId));
+          })
           /* Re-fetched after the server confirms, so the board reconciles
              with the Sheet instead of trusting the optimistic removal. */
           .then(() => {
@@ -3685,19 +3706,28 @@
             return loadOrders({ silent: true });
           })
           .then(() => {
-            showToast("Order deleted successfully");
+            if (archivePushSucceeded) clearDashboardError("report-pending");
+            showToast("Order archived in the Monthly Report and removed from Live Orders.");
             return true;
           })
           .catch((error) => {
             console.warn("[Orders] delete failed:", error && error.message);
+            /* Put the order back where it was and remove the archive entry
+               that was written for it, so the board and report agree. */
+            serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
+            bumpOrdersMutationGeneration();
+            if (backendReady) {
+              backendOrders = restoreAt(backendOrders, target, index);
+            } else {
+              writeOrders(restoreAt(readOrders(), target, index));
+            }
+            removeArchivedOrder(orderId);
+            clearDashboardError("report-pending");
             if (isAuthFailure(error)) {
-              serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
+              renderAll();
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return false;
             }
-            serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
-            bumpOrdersMutationGeneration();
-            backendOrders = restoreAt(backendOrders, target, index);
             const message =
               "Could not delete order " + orderId + ": " +
               describeSyncError(error, "please retry.");
@@ -3730,8 +3760,8 @@
           });
       };
 
-      /* Filing asks first because it has no way back, and delete asks first
-         because it removes the row for good without filing it anywhere. */
+      /* Both actions ask first because they clear the live row; both archive a
+         full restorable snapshot into the Monthly Report before doing so. */
       const handleReportClick = (event) => {
         const button = event.target.closest("[data-report-id]");
         if (!button) return;
@@ -3767,7 +3797,11 @@
         if (!button) return;
 
         const orderId = button.dataset.deleteId;
-        if (!window.confirm("Are you sure you want to delete this order?")) return;
+        if (!window.confirm(
+          "Delete order " + orderId + " from Live Orders?\n\n" +
+          "A full snapshot is archived in the Monthly Report so the order is never lost. " +
+          "You can Restore it to Live Orders or Permanently Delete it from the Monthly Report later."
+        )) return;
         runRowAction(
           button,
           () => deleteOrderForGood(orderId),
@@ -3780,21 +3814,94 @@
         );
       };
 
-      /* Deletes a confirmed order out of the log for good, which is the only
-         thing in this dashboard that moves revenue backwards.
+      /* Restores an archived snapshot from the Monthly Report back to Live
+         Orders. The server writes the snapshot into the Orders tab, clears the
+         live order tombstone and removes the archived row; locally the entry
+         leaves the log and the restored order reappears on the live board. */
+      const restoreLoggedOrderToLive = async (orderId) => {
+        orderId = String(orderId === undefined || orderId === null ? "" : orderId).trim();
+        const key = normalizeOrderKey(orderId);
+        const entry = archivedOrders.find((item) => normalizeOrderKey(item.orderId) === key);
+        if (!key || !entry) {
+          showToast("That archived order is no longer in the log.");
+          return false;
+        }
+
+        if (backendReady && (!backend || typeof backend.restoreArchivedOrder !== "function")) {
+          showToast("This build cannot restore archived orders from the database.");
+          return false;
+        }
+
+        const parsedSnapshot = parseOrderSnapshotValue(entry.orderSnapshot);
+        const builtSnapshot = buildArchivedOrderSnapshot(entry);
+        const snapshot = parsedSnapshot
+          ? Object.assign({}, parsedSnapshot, builtSnapshot || {}, { orderId: key })
+          : builtSnapshot;
+        let restoredSource = snapshot;
+        if (backendReady) {
+          const result = await withSyncRetry(() => backend.restoreArchivedOrder(orderId, snapshot));
+          if (result && result.order && typeof result.order === "object" && !Array.isArray(result.order)) {
+            restoredSource = result.order;
+          }
+        }
+        const restoredOrder = normalizeOrder(restoredSource);
+        if (!restoredOrder) {
+          throw new Error("Restore returned no valid order for " + orderId + ".");
+        }
+
+        bumpArchivedMutationGeneration();
+        bumpOrdersMutationGeneration();
+        serverDeletedArchivedIds.delete(key);
+        serverDeletedOrderIds.delete(key);
+        archivedOrders = archivedOrders.filter((item) => normalizeOrderKey(item.orderId) !== key);
+        writeStoredArchive();
+        if (backendReady) {
+          backendOrders = (backendOrders || [])
+            .filter((order) => normalizeOrderKey(order.orderId) !== key)
+            .concat([restoredOrder]);
+        } else {
+          writeOrders(
+            readOrders()
+              .filter((order) => normalizeOrderKey(order.orderId) !== key)
+              .concat([restoredOrder])
+          );
+        }
+        renderAll();
+
+        if (backendReady) {
+          try {
+            await loadOrders({ silent: true });
+            await loadArchivedOrders({ silent: true });
+          } catch (error) {
+            console.warn(
+              "[Monthly Report] restored order saved locally; refresh will reconcile:",
+              error && error.message
+            );
+          }
+        }
+        clearDashboardError("report");
+        clearDashboardError("action");
+        showToast("Order " + orderId + " restored to Live Orders.");
+        return true;
+      };
+
+      /* Permanently deletes a confirmed order out of the log, which is the only
+         thing in this dashboard that moves revenue backwards. Both the archived
+         snapshot and any live copy are removed and tombstoned on the server, so
+         the order can never be restored or resurrected.
 
          Nothing is stored twice: localStorage is the canonical copy and is
-         written synchronously here, then the server row is dropped so the entry
-         does not come back on the next loadArchivedOrders(). Deleting from the
-         log is not reversible - there is no re-file button, because re-filing
-         means putting an order back on the live board - so the click asks
-         first and names the amount it is about to take off the books.
+         written synchronously here, then the server rows are dropped so the
+         entry does not come back on the next loadArchivedOrders(). Permanent
+         deletion is not reversible, so the click asks first and names the
+         amount it is about to take off the books.
 
          Resolves true when the entry is gone, false when the server refused and
-         the row had to be put back. Nothing rejects, like the two live actions
+         the rows had to be put back. Nothing rejects, like the two live actions
          above. */
       const deleteLoggedOrderForGood = (orderId) => {
         orderId = String(orderId === undefined || orderId === null ? "" : orderId).trim();
+        const key = normalizeOrderKey(orderId);
         const index = archivedOrders.findIndex((entry) => String(entry.orderId).trim() === orderId);
         if (index === -1 || !orderId) {
           showToast("That confirmed order is no longer in the log.");
@@ -3811,9 +3918,49 @@
           return Promise.resolve(false);
         }
 
+        /* Snapshot any live copy as well: Permanent Delete removes both rows
+           and tombstones both record types. */
+        const liveBefore = readOrders();
+        const liveIndex = liveBefore.findIndex((order) => normalizeOrderKey(order.orderId) === key);
+        const liveTarget = liveIndex >= 0 ? liveBefore[liveIndex] : null;
+
+        const restoreLocalState = () => {
+          serverDeletedArchivedIds.delete(key);
+          serverDeletedOrderIds.delete(key);
+          bumpArchivedMutationGeneration();
+          bumpOrdersMutationGeneration();
+          archivedOrders = archivedOrders
+            .filter((entry) => normalizeOrderKey(entry.orderId) !== key)
+            .concat([target]);
+          sortArchivedOrders();
+          writeStoredArchive();
+          if (liveTarget) {
+            if (backendReady) {
+              const present = (backendOrders || []).some(
+                (order) => normalizeOrderKey(order.orderId) === key
+              );
+              if (!present) backendOrders = restoreAt(backendOrders || [], liveTarget, liveIndex);
+            } else if (!readOrders().some((order) => normalizeOrderKey(order.orderId) === key)) {
+              writeOrders(restoreAt(readOrders(), liveTarget, liveIndex));
+            }
+          }
+          renderAll();
+        };
+
         bumpArchivedMutationGeneration();
-        serverDeletedArchivedIds.add(normalizeOrderKey(orderId));
-        archivedOrders = archivedOrders.filter((entry) => normalizeOrderKey(entry.orderId) !== normalizeOrderKey(orderId));
+        bumpOrdersMutationGeneration();
+        serverDeletedArchivedIds.add(key);
+        serverDeletedOrderIds.add(key);
+        archivedOrders = archivedOrders.filter((entry) => normalizeOrderKey(entry.orderId) !== key);
+        if (liveTarget) {
+          if (backendReady) {
+            backendOrders = (backendOrders || []).filter(
+              (order) => normalizeOrderKey(order.orderId) !== key
+            );
+          } else {
+            writeOrders(readOrders().filter((order) => normalizeOrderKey(order.orderId) !== key));
+          }
+        }
         writeStoredArchive();
 
         /* renderAll(), not just renderReport(): confirmedOrders() is the source
@@ -3823,36 +3970,27 @@
         renderAll();
 
         if (!backendReady) {
-          showToast("Order deleted successfully");
+          showToast("Order permanently deleted.");
           return Promise.resolve(true);
         }
 
         return withSyncRetry(() => backend
           .deleteCompletedOrder(orderId))
-          .then(() => loadArchivedOrders({ silent: true }))
           .then(() => {
-            showToast("Order deleted successfully");
+            scrubLocalOrdersByIds([orderId]);
+            return loadArchivedOrders({ silent: true });
+          })
+          .then(() => {
+            showToast("Order permanently deleted.");
             return true;
           })
           .catch((error) => {
             console.warn("[Monthly Report] log delete failed:", error && error.message);
+            restoreLocalState();
             if (isAuthFailure(error)) {
-              serverDeletedArchivedIds.delete(normalizeOrderKey(orderId));
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return false;
             }
-            /* Re-inserted then re-sorted rather than spliced back at index: the log
-               is ordered newest-confirmation-first, and the sort puts the row
-               back where it belongs without the months underneath it moving.
-               Refusing the delete has to mean the money stays on the books. */
-            serverDeletedArchivedIds.delete(normalizeOrderKey(orderId));
-            bumpArchivedMutationGeneration();
-            archivedOrders = archivedOrders
-              .filter((entry) => normalizeOrderKey(entry.orderId) !== normalizeOrderKey(orderId))
-              .concat([target]);
-            sortArchivedOrders();
-            writeStoredArchive();
-            renderAll();
             const message =
               "Could not delete order " + orderId + ": " +
               describeSyncError(error, "please retry.");
@@ -3860,6 +3998,35 @@
             showDashboardError(message, "report");
             return false;
           });
+      };
+
+      const handleLogRestoreClick = (event) => {
+        const button = event.target.closest("[data-log-restore-id]");
+        if (!button) return;
+
+        const orderId = button.dataset.logRestoreId;
+        const entry = archivedOrders.find((item) => item.orderId === orderId);
+        if (!entry) {
+          showToast("That archived order is no longer in the log.");
+          return;
+        }
+
+        if (!window.confirm(
+          "Restore order " + orderId + " to Live Orders?\n\n" +
+          "Its archived snapshot is written back to the live Orders table, the " +
+          "live-order tombstone is cleared, and the entry leaves the Monthly Report."
+        )) return;
+
+        runRowAction(
+          button,
+          () => restoreLoggedOrderToLive(orderId),
+          (restored) => {
+            if (restored) {
+              clearDashboardError("report");
+              clearDashboardError("action");
+            }
+          }
+        );
       };
 
       const handleLogDeleteClick = (event) => {
@@ -3876,10 +4043,11 @@
         /* Names the amount because that is the part an admin cannot see from
            the row alone, and it is the part that gets taken away. */
         if (!window.confirm(
-          "Delete confirmed order " + orderId + "?\n\n" +
-          "This is permanent. " + formatAED(entry.totalAED) +
+          "Permanently delete order " + orderId + "?\n\n" +
+          "This cannot be undone. " + formatAED(entry.totalAED) +
           " comes out of Confirmed Revenue and Total Revenue, the confirmed " +
-          "order count drops by one, and the entry is removed from the database."
+          "order count drops by one, and both the archived snapshot and any live " +
+          "copy are removed from the database and tombstoned so they can never come back."
         )) return;
 
         runRowAction(
@@ -5716,11 +5884,73 @@
          exactly one moment: the click that files it. */
       const confirmedOrders = () => archivedOrders;
 
+      /* Parses the nested full-order snapshot (object or JSON string) stored
+         with an archived order. Returns null when absent or malformed. */
+      const parseOrderSnapshotValue = (value) => {
+        if (!value) return null;
+        let parsed = value;
+        if (typeof value === "string") {
+          const text = value.trim();
+          if (!text) return null;
+          try {
+            parsed = JSON.parse(text);
+          } catch {
+            return null;
+          }
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        return Object.keys(parsed).length ? parsed : null;
+      };
+
+      /* Canonical full snapshot of an archived order. The nested orderSnapshot
+         (when present) keeps the original live status so Restore brings the
+         order back in the state it was actually in. */
+      const buildArchivedOrderSnapshot = (order) => {
+        const normalized = normalizeOrder(order);
+        if (!normalized) return null;
+        const rawSnapshot = parseOrderSnapshotValue(order && order.orderSnapshot);
+        const snapshot = {
+          orderId: normalized.orderId,
+          customerName: normalized.customerName,
+          email: normalized.email,
+          phone: normalized.phone,
+          address: normalized.address,
+          payment: normalized.payment,
+          paymentMethod: normalized.paymentMethod,
+          paymentStatus: normalized.paymentStatus,
+          requestedDeliveryDate: normalized.requestedDeliveryDate,
+          items: normalized.items,
+          totalAED: normalized.totalAED,
+          status: rawSnapshot && rawSnapshot.status ? String(rawSnapshot.status) : normalized.status,
+          createdAt: normalized.createdAt,
+          currencyAtOrder: normalized.currencyAtOrder,
+        };
+        if (normalized.completedAt) snapshot.completedAt = normalized.completedAt;
+        return snapshot;
+      };
+
       /* Log entries are orders plus a completion timestamp, so they go through
-         the same normaliser the live tables use. */
+         the same normaliser the live tables use. The full orderSnapshot is
+         preserved alongside the row fields for Restore. */
       const normalizeArchivedOrder = (entry) => {
-        const order = normalizeOrder(entry);
+        const snapshot = parseOrderSnapshotValue(
+          entry && (entry.orderSnapshot || entry.order_snapshot || entry["Order Snapshot"])
+        );
+        const source = Object.assign({}, snapshot || {}, entry || {});
+        if (snapshot) {
+          [
+            "orderId", "customerName", "phone", "email", "address", "payment",
+            "paymentMethod", "paymentStatus", "requestedDeliveryDate", "items",
+            "totalAED", "createdAt", "currencyAtOrder",
+          ].forEach((key) => {
+            if (source[key] === undefined || source[key] === null || source[key] === "") {
+              source[key] = snapshot[key];
+            }
+          });
+        }
+        const order = normalizeOrder(source);
         if (!order) return null;
+        if (snapshot) order.orderSnapshot = snapshot;
         order.completedAt = String((entry && entry.completedAt) || "");
         order._pendingPush = Boolean(entry && entry._pendingPush === true);
         order._pushError = String((entry && entry._pushError) || "");
@@ -5741,8 +5971,9 @@
           items: rowValue(row, "Items Purchased", "Items", "items"),
           totalAED: rowValue(row, "Total Amount", "Total", "total", "totalAmount", "total_aed"),
           currencyAtOrder: rowValue(row, "Currency", "currency_at_order"),
-          /* Filed orders are delivered by definition, whatever the live row
-             said when it was archived. */
+          orderSnapshot: rowValue(row, "Order Snapshot", "orderSnapshot", "order_snapshot"),
+          /* Archived rows display as completed; the nested orderSnapshot keeps
+             the original live status for Restore. */
           status: "delivered",
           createdAt: rowValue(row, "order_date", "Date", "date", "createdAt", "created_at"),
           completedAt: rowValue(row, "completed_at", "Completed At"),
@@ -5793,9 +6024,11 @@
          and leaves the live order alone rather than dropping a sale it cannot
          write down. */
       const addArchivedOrder = (order) => {
+        const snapshot = buildArchivedOrderSnapshot(order);
         const record = normalizeArchivedOrder(
           Object.assign({}, order, {
             status: "delivered",
+            orderSnapshot: snapshot || undefined,
             completedAt: new Date().toISOString(),
             _pendingPush: backendReady,
             _pushError: "",
@@ -5863,11 +6096,13 @@
         });
       };
 
+      /* Rollback-only removal of a filed archive row: never tombstones the ID,
+         so a failed live delete can undo the filing and be retried later. */
       const removeArchivedFromBackend = (orderId) => {
-        if (!backendReady || !backend || typeof backend.deleteCompletedOrder !== "function") {
+        if (!backendReady || !backend || typeof backend.removeArchivedOrder !== "function") {
           return Promise.resolve(false);
         }
-        return backend.deleteCompletedOrder(orderId).then(() => true).catch((error) => {
+        return backend.removeArchivedOrder(orderId).then(() => true).catch((error) => {
           console.warn("[Monthly Report] could not undo the server archive entry:", error && error.message);
           return false;
         });
@@ -6191,9 +6426,10 @@
           "<td>" + loggedDeliveryCell(entry) + "</td>" +
           "<td>" + escapeHTML(formatDate(entry.completedAt)) + "</td>" +
           '<td><span class="badge badge--archived">Completed</span></td>' +
-          /* One action per row, and only on a real order row - never on the
-             month divider, which carries no entry to delete. */
-          '<td class="cell-actions">' + logDeleteButtonHTML(entry) + "</td>"
+          /* Two actions per row, and only on a real order row - never on the
+             month divider: Restore returns the snapshot to Live Orders, while
+             Permanent Delete tombstones both copies forever. */
+          '<td class="cell-actions">' + logRestoreButtonHTML(entry) + logDeleteButtonHTML(entry) + "</td>"
         );
       };
 
@@ -6786,7 +7022,8 @@ const exportCSV = () => {
           return found && found.title ? String(found.title) : "";
         };
 
-        /* --- Backup vault table (append-only, newest first) --- */
+        /* --- Backup vault table (append-only except explicit admin delete,
+               newest first) --- */
         const backupBody = $("#vault-backup-body");
         const backupEmpty = $("#vault-backup-empty");
         if (backupBody && backupEmpty) {
@@ -6795,8 +7032,8 @@ const exportCSV = () => {
           const backupHint = $("#vault-backup-hint");
           if (backupHint) {
             backupHint.textContent = backups.length
-              ? `${backups.length} immutable snapshot(s) in lurei_backup_vault — never auto-deleted by sync, reset or cleanup.`
-              : "Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup.";
+              ? `${backups.length} immutable snapshot(s) in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes one from local Vault and the server Product Backups tab.`
+              : "Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes one from local Vault and the server Product Backups tab.";
           }
 
           backups.forEach((snapshot) => {
@@ -6858,7 +7095,46 @@ const exportCSV = () => {
                 });
             });
 
-            tdActions.appendChild(restoreBtn);
+            const deleteBtn = document.createElement("button");
+            deleteBtn.className = "nav-link";
+            deleteBtn.type = "button";
+            deleteBtn.style.width = "auto";
+            deleteBtn.textContent = "Delete Permanently";
+            deleteBtn.addEventListener("click", () => {
+              if (deleteBtn.disabled) return;
+              if (typeof catalogueApi.deleteBackupSnapshot !== "function") {
+                showToast("Permanent snapshot delete is unavailable in this session.");
+                return;
+              }
+              if (!window.confirm(
+                `Permanently delete snapshot "${snapshot.snapshotId}" of "${title}"?\n\n` +
+                "This removes the snapshot from lurei_backup_vault and from the live server's Product Backups tab. " +
+                "The live product itself is not affected. This cannot be undone."
+              )) return;
+              deleteBtn.disabled = true;
+              Promise.resolve()
+                .then(() => catalogueApi.deleteBackupSnapshot(snapshot.snapshotId))
+                .then((result) => {
+                  if (!result || result.ok !== true) {
+                    throw new Error(
+                      (result && result.error) || "Server did not confirm snapshot deletion."
+                    );
+                  }
+                  clearDashboardError("vault");
+                  showToast(`Snapshot "${snapshot.snapshotId}" permanently deleted.`);
+                })
+                .catch((error) => {
+                  const message = "Permanent delete failed: " + (error && error.message ? error.message : String(error));
+                  showDashboardError(message, "vault");
+                  showToast(message);
+                })
+                .finally(() => {
+                  if (deleteBtn.isConnected) deleteBtn.disabled = false;
+                  renderStorageVault();
+                });
+            });
+
+            tdActions.append(restoreBtn, document.createTextNode(" "), deleteBtn);
             tr.append(tdSnapshot, tdTitle, tdAction, tdCaptured, tdActions);
             backupBody.appendChild(tr);
           });
@@ -7278,6 +7554,7 @@ const exportCSV = () => {
       /* ---------------- Monthly Report controls ---------------- */
       /* Delegated, because renderReport() rebuilds every row on each render -
          a listener bound to a button would die with the row that owned it. */
+      logBody.addEventListener("click", handleLogRestoreClick);
       logBody.addEventListener("click", handleLogDeleteClick);
 
       logMonthFilter.addEventListener("click", (event) => {

@@ -1238,12 +1238,14 @@
       return gasRequest("archiveOrder", { order }, true);
     },
 
-    /* Delete is idempotent by Order ID: the id is trimmed before send, the
-       request rides gasRequest (no-store + ?_t buster, auto-retry up to 2
-       attempts on transient lock/HTML/5xx errors), and a "No order with id"
-       reply means the row is already gone — treated as success so the
-       dashboard never reports "refused" for a delete that already happened
-       (double-click, retried request, or row filed then deleted). */
+    /* Delete is idempotent by Order ID: server-side deleteOrder_ archives a
+       full snapshot into Archived Orders before removing the live row (unless
+       the archived ID was permanently deleted), so deleting never silently
+       loses the order. The id is trimmed before send, the request rides
+       gasRequest (no-store + ?_t buster, auto-retry up to 2 attempts on
+       transient lock/HTML/5xx errors), and a "No order with id" reply means
+       the row is already gone — treated as success so the dashboard never
+       reports "refused" for a delete that already happened. */
     deleteOrder: async (orderId) => {
       const id = String(orderId === undefined || orderId === null ? "" : orderId).trim();
       if (!id) throw new Error("deleteOrder needs an orderId.");
@@ -1256,6 +1258,8 @@
         throw error;
       }
     },
+    /* Monthly Report Permanent Delete: removes the archived row and any live
+       copy, and tombstones both record types so the order can never resurrect. */
     deleteCompletedOrder: async (orderId) => {
       const id = String(orderId === undefined || orderId === null ? "" : orderId).trim();
       if (!id) throw new Error("deleteCompletedOrder needs an orderId.");
@@ -1265,6 +1269,32 @@
         const message = String((error && error.message) || error || "");
         if (/No (?:archived )?order with id/i.test(message)) {
           return { ok: true, alreadyGone: true, deletedId: id };
+        }
+        throw error;
+      }
+    },
+    /* Explicit admin Restore from Monthly Report: writes the archived snapshot
+       back to the live Orders tab and clears the live order tombstone. */
+    restoreArchivedOrder: async (orderId, snapshot) => {
+      const id = String(orderId === undefined || orderId === null ? "" : orderId).trim();
+      if (!id) throw new Error("restoreArchivedOrder needs an orderId.");
+      const payload = { orderId: id };
+      if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)) {
+        payload.snapshot = snapshot;
+      }
+      return gasRequest("restoreArchivedOrder", payload, true);
+    },
+    /* Rollback-only removal of a filed archive row (no tombstone is created)
+       so a failed live delete can undo the filing and be retried later. */
+    removeArchivedOrder: async (orderId) => {
+      const id = String(orderId === undefined || orderId === null ? "" : orderId).trim();
+      if (!id) throw new Error("removeArchivedOrder needs an orderId.");
+      try {
+        return await gasRequest("removeArchivedOrder", { orderId: id }, true);
+      } catch (error) {
+        const message = String((error && error.message) || error || "");
+        if (/No archived order with id/i.test(message)) {
+          return { ok: true, alreadyGone: true, removedId: id };
         }
         throw error;
       }
@@ -1329,6 +1359,12 @@
     recordProductBackup: (snapshot) =>
       gasRequest("recordProductBackup", { snapshot }, true),
     listProductBackups: () => gasRequest("listProductBackups", null, true),
+    /* Explicit admin Permanent Delete of one Product Backups snapshot row. */
+    deleteProductBackup: async (snapshotId) => {
+      const id = String(snapshotId === undefined || snapshotId === null ? "" : snapshotId).trim();
+      if (!id) throw new Error("deleteProductBackup needs a snapshotId.");
+      return gasRequest("deleteProductBackup", { snapshotId: id }, true);
+    },
     verifyProduct: (id) => gasRequest("verifyProduct", { id }, true),
     restoreProductBackup: (snapshotId) =>
       gasRequest("restoreProductBackup", { snapshotId }, true),
@@ -4716,7 +4752,9 @@
    * ------------------------------------------------------------------ *
    * Every mutation records a local snapshot FIRST (append-only key
    * lurei_backup_vault, never pruned by sync/cleanup/reset), mutates the
-   * local store, then queues a live-sync entry. The queue is drained in
+   * local store, then queues a live-sync entry. The only exception is an
+   * explicit admin Permanent Delete via deleteBackupSnapshot(), which removes
+   * one server snapshot first and then that local vault entry. The queue is drained in
    * order: each entry records its snapshot on the server vault, applies the
    * write (updateProduct with idempotent addProduct fallback, deleteProduct
    * for removals), and re-reads the persisted row via verifyProduct.
@@ -5404,6 +5442,49 @@
     };
   };
 
+  /* Explicit admin-only Permanent Delete of one Storage Vault snapshot.
+     The vault never self-purges; this is the single deliberate exception.
+     The server Product Backups row is deleted first, then the local vault
+     entry is removed. A snapshot still referenced by a pending sync queue
+     entry cannot be deleted because the queue still needs that backup. */
+  var deleteBackupSnapshot = async function (snapshotId) {
+    var key = String(snapshotId === null || snapshotId === undefined ? "" : snapshotId).trim();
+    if (!key) throw new Error("Permanent delete needs a snapshot id.");
+    var pendingRef = readSyncQueue().some(function (entry) {
+      return String((entry && entry.snapshotId) || "") === key;
+    });
+    if (pendingRef) {
+      throw new Error(
+        "Snapshot " + key + " is still referenced by a pending live-sync change. Retry sync first."
+      );
+    }
+    var backend = requireLiveBackend();
+    if (typeof backend.deleteProductBackup !== "function") {
+      throw new Error("Live server does not support deleteProductBackup.");
+    }
+    var response = await backend.deleteProductBackup(key);
+    var vault = readBackupVault();
+    var remaining = vault.filter(function (entry) {
+      return String(entry.snapshotId) !== key;
+    });
+    var removedLocal = remaining.length !== vault.length;
+    try {
+      localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(remaining));
+    } catch (error) {
+      throw new Error(
+        "Server snapshot was deleted but the local Storage Vault entry could not be updated: " +
+          String((error && error.message) || error)
+      );
+    }
+    return {
+      ok: true,
+      snapshotId: key,
+      deleted: true,
+      removedLocal: removedLocal,
+      alreadyGone: !!(response && response.alreadyGone),
+    };
+  };
+
   /* ------------------------------------------------------------------ *
    * Store API
    * ------------------------------------------------------------------ */
@@ -5858,6 +5939,9 @@
     restoreFromBackup: function (snapshotId) {
       return restoreFromBackup(snapshotId);
     },
+    deleteBackupSnapshot: function (snapshotId) {
+      return deleteBackupSnapshot(snapshotId);
+    },
     syncStatus: function () {
       return readSyncStatus();
     },
@@ -6019,6 +6103,7 @@
     verifiedBase: readVerifiedBase,
     backupVault: listBackupSnapshots,
     restoreFromBackup: function (snapshotId) { return store.restoreFromBackup(snapshotId); },
+    deleteBackupSnapshot: function (snapshotId) { return store.deleteBackupSnapshot(snapshotId); },
     serverBackups: function () { return store.serverBackups(); },
     syncStatus: function () { return store.syncStatus(); },
     pendingSync: function () { return store.pendingSync(); },
@@ -6077,6 +6162,7 @@
     retry: function () { return reconcilePendingCatalogue(); },
     backups: function () { return listBackupSnapshots(); },
     restoreFromBackup: function (snapshotId) { return restoreFromBackup(snapshotId); },
+    deleteBackupSnapshot: function (snapshotId) { return deleteBackupSnapshot(snapshotId); },
     serverBackups: function () {
       return store.serverBackups();
     },

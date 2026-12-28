@@ -59,8 +59,19 @@
  *        updateOrderStatus { orderId, status }
  *        updateOrderPaymentStatus { orderId, paymentStatus }
  *        updateDeliveryDate { orderId, date } -> { ok, orderId, date }
- *        deleteOrder       { orderId } -> { status: "success", deletedId, ok: true }
- *        archiveOrder      { order }   -> marks the row delivered
+ *        deleteOrder       { orderId } -> archives a full snapshot into
+ *                            Archived Orders, deletes the live row, and records
+ *                            the order tombstone
+ *        archiveOrder      { order }   -> upserts full Order Snapshot JSON into
+ *                            Archived Orders and marks the live row delivered
+ *        restoreArchivedOrder { orderId } -> restores an archived snapshot to
+ *                            the live Orders tab and clears its live tombstone
+ *        removeArchivedOrder { orderId } -> rollback-only removal of an
+ *                            archived row (does not create a tombstone)
+ *        deleteArchivedOrder { orderId } -> permanent delete: removes archived
+ *                            and live rows and tombstones both record types
+ *        deleteProductBackup { snapshotId } -> explicit permanent deletion of
+ *                            one Product Backups snapshot row
  *        addProduct / updateProduct / updateStock -> verified allowlist writes
  *        deleteProduct     { id } -> removes the row from the "Products"
  *                            tab by Product ID (Recycle Bin permanent delete)
@@ -111,6 +122,7 @@ var ARCHIVED_ORDER_HEADERS = [
   "Currency",
   "Payment Status",
   "Completed At",
+  "Order Snapshot",
 ];
 
 /* Canonical header row for the "Products" tab. The tab is created on demand
@@ -129,8 +141,10 @@ var PRODUCT_HEADERS = [
 ];
 
 /* Immutable, append-only backup vault for product mutations. Snapshots are
-   never overwritten or pruned by sync/cleanup; listProductBackups only reads
-   and restoreProductBackup rebuilds a Products row from one snapshot. */
+   never overwritten or pruned by sync/cleanup; listProductBackups only reads,
+   restoreProductBackup rebuilds a Products row from one snapshot, and
+   deleteProductBackup is the only explicit admin path that can remove one
+   snapshot row. */
 var PRODUCT_BACKUPS_HEADERS = [
   "Snapshot ID",
   "Timestamp",
@@ -185,6 +199,7 @@ var ADMIN_ACTIONS_ = {
   updateStock: true,
   recordProductBackup: true,
   listProductBackups: true,
+  deleteProductBackup: true,
   verifyProduct: true,
   restoreProductBackup: true,
   restoreProduct: true,
@@ -193,6 +208,8 @@ var ADMIN_ACTIONS_ = {
   updateDeliveryDate: true,
   deleteOrder: true,
   archiveOrder: true,
+  restoreArchivedOrder: true,
+  removeArchivedOrder: true,
   deleteArchivedOrder: true,
 };
 var ADMIN_MUTATION_ACTIONS_ = {
@@ -203,6 +220,7 @@ var ADMIN_MUTATION_ACTIONS_ = {
   syncProducts: true,
   updateStock: true,
   recordProductBackup: true,
+  deleteProductBackup: true,
   restoreProductBackup: true,
   restoreProduct: true,
   updateOrderStatus: true,
@@ -210,6 +228,8 @@ var ADMIN_MUTATION_ACTIONS_ = {
   updateDeliveryDate: true,
   deleteOrder: true,
   archiveOrder: true,
+  restoreArchivedOrder: true,
+  removeArchivedOrder: true,
   deleteArchivedOrder: true,
 };
 
@@ -576,6 +596,21 @@ function performAdminAction_(action, payload) {
         revision: backupMeta.revision,
       };
     }
+    case "deleteProductBackup": {
+      var removedBackup = deleteProductBackup_(payload);
+      return {
+        ok: true,
+        status: "success",
+        deletedId: removedBackup.snapshotId,
+        snapshotId: removedBackup.snapshotId,
+        deleted: removedBackup.deleted,
+        alreadyGone: removedBackup.alreadyGone,
+        revision: dataRevision_(),
+        message: removedBackup.deleted
+          ? "Backup snapshot permanently deleted"
+          : "Backup snapshot was already deleted",
+      };
+    }
     case "verifyProduct":
       return { ok: true, product: verifyProduct_(payload), revision: dataRevision_() };
     case "restoreProductBackup": {
@@ -631,20 +666,10 @@ function performAdminAction_(action, payload) {
     case "deleteOrder": {
       /* Accepts every id spelling the clients send (orderId / order_id /
          id / "Order ID", or nested inside order) so a valid delete is
-         never refused for a key-name mismatch. */
-      var rawOrder = payload.order && typeof payload.order === "object" ? payload.order : null;
-      var deleteId =
-        payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
-          ? payload.orderId
-          : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
-            ? payload.order_id
-            : payload.id !== undefined && payload.id !== null && payload.id !== ""
-              ? payload.id
-              : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
-                ? payload["Order ID"]
-                : rawOrder
-                  ? rawOrder.orderId || rawOrder.order_id || rawOrder.id || rawOrder["Order ID"] || ""
-                  : "";
+         never refused for a key-name mismatch. Server-side deleteOrder_
+         archives the live row's full snapshot first (unless permanently
+         deleted) so no delete path can silently lose the order. */
+      var deleteId = orderIdFromPayload_(payload);
       var deletedId = deleteOrder_(deleteId);
       return {
         status: "success",
@@ -653,26 +678,37 @@ function performAdminAction_(action, payload) {
         deleted: deletedId,
         deletedIds: [String(deletedId)],
         revision: dataRevision_(),
-        message: "Order deleted successfully",
+        message: "Order archived and deleted successfully",
       };
     }
     case "archiveOrder":
       return { ok: true, order: archiveOrder_(payload.order || payload), revision: dataRevision_() };
+    case "restoreArchivedOrder": {
+      var restoredArchived = restoreArchivedOrder_(payload);
+      return {
+        status: "success",
+        ok: true,
+        orderId: restoredArchived.orderId,
+        restoredId: restoredArchived.orderId,
+        order: restoredArchived.order,
+        clearedOrderTombstone: restoredArchived.clearedOrderTombstone === true,
+        revision: dataRevision_(),
+        message: "Archived order restored to Live Orders",
+      };
+    }
+    case "removeArchivedOrder": {
+      var removedArchive = removeArchivedOrder_(orderIdFromPayload_(payload));
+      return {
+        status: "success",
+        ok: true,
+        removedId: removedArchive.orderId,
+        orderId: removedArchive.orderId,
+        removed: removedArchive.removed === true,
+        revision: dataRevision_(),
+      };
+    }
     case "deleteArchivedOrder": {
-      var archivedRaw =
-        payload.order && typeof payload.order === "object" ? payload.order : null;
-      var archivedId =
-        payload.orderId !== undefined && payload.orderId !== null && payload.orderId !== ""
-          ? payload.orderId
-          : payload.order_id !== undefined && payload.order_id !== null && payload.order_id !== ""
-            ? payload.order_id
-            : payload.id !== undefined && payload.id !== null && payload.id !== ""
-              ? payload.id
-              : payload["Order ID"] !== undefined && payload["Order ID"] !== null && payload["Order ID"] !== ""
-                ? payload["Order ID"]
-                : archivedRaw
-                  ? archivedRaw.orderId || archivedRaw.order_id || archivedRaw.id || archivedRaw["Order ID"] || ""
-                  : "";
+      var archivedId = orderIdFromPayload_(payload);
       var deletedArchivedId = deleteArchivedOrder_(archivedId);
       return {
         status: "success",
@@ -681,7 +717,7 @@ function performAdminAction_(action, payload) {
         deleted: deletedArchivedId,
         deletedIds: [String(deletedArchivedId)],
         revision: dataRevision_(),
-        message: "Archived order deleted successfully",
+        message: "Archived order permanently deleted",
       };
     }
     default:
@@ -1126,14 +1162,38 @@ function ensureArchivedOrdersSheet_() {
 
 function ensureArchivedOrderHeaders_(sheet) {
   if (!sheet) return;
-  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 1) {
-    var first = String(sheet.getRange(1, 1).getValue());
-    if (first !== "") return;
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  var hasHeaderRow =
+    lastRow >= 1 && lastCol >= 1 && String(sheet.getRange(1, 1).getValue()) !== "";
+  if (!hasHeaderRow) {
+    sheet
+      .getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length)
+      .setValues([ARCHIVED_ORDER_HEADERS]);
+    sheet.getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length).setFontWeight("bold");
+    return;
   }
-  sheet
-    .getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length)
-    .setValues([ARCHIVED_ORDER_HEADERS]);
-  sheet.getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length).setFontWeight("bold");
+  /* Existing Archived Orders tabs predate newer columns (notably
+     "Order Snapshot"). Append only the missing canonical headers so legacy
+     rows stay readable and new rows always persist the full snapshot. */
+  var head = headers_(sheet);
+  var present = {};
+  for (var i = 0; i < head.length; i++) {
+    var key = normalizeKey_(head[i]);
+    if (key) present[key] = true;
+  }
+  var nextCol = Math.max(lastCol, 1) + 1;
+  var added = false;
+  for (var h = 0; h < ARCHIVED_ORDER_HEADERS.length; h++) {
+    var canonical = ARCHIVED_ORDER_HEADERS[h];
+    var canonicalKey = normalizeKey_(canonical);
+    if (!canonicalKey || present[canonicalKey]) continue;
+    sheet.getRange(1, nextCol).setValue(canonical).setFontWeight("bold");
+    present[canonicalKey] = true;
+    nextCol++;
+    added = true;
+  }
+  if (added) SpreadsheetApp.flush();
 }
 
 var PRODUCT_SHEET_ALIASES_ = [
@@ -1312,7 +1372,9 @@ function backupsSheet_() {
 }
 
 /* Get-or-create the append-only "Product Backups" tab, placed after the
-   Products tab when possible. Never deletes, clears or rewrites old rows. */
+   Products tab when possible. Sync/cleanup never deletes, clears or rewrites
+   old rows; only the explicit admin deleteProductBackup action removes one
+   snapshot row. */
 function ensureBackupsSheet_() {
   var sheet = backupsSheet_();
   if (sheet) {
@@ -1485,6 +1547,41 @@ function findRowBy_(sheet, column, value) {
    lowercased. Order IDs are case-insensitive identifiers (LUREI-123). */
 function normalizeId_(value) {
   return String(value === undefined || value === null ? "" : value).trim().toLowerCase();
+}
+
+/* Resolves the order identifier from every spelling the clients send
+   (orderId / order_id / id / "Order ID", flat or nested in order/archivedOrder). */
+function orderIdFromPayload_(payload) {
+  payload = payload && typeof payload === "object" ? payload : {};
+  var nested = payload.order && typeof payload.order === "object" ? payload.order : null;
+  var archived =
+    payload.archivedOrder && typeof payload.archivedOrder === "object"
+      ? payload.archivedOrder
+      : null;
+  var candidates = [payload.orderId, payload.order_id, payload.id, payload["Order ID"]];
+  if (nested) {
+    candidates = candidates.concat([
+      nested.orderId,
+      nested.order_id,
+      nested.id,
+      nested["Order ID"],
+    ]);
+  }
+  if (archived) {
+    candidates = candidates.concat([
+      archived.orderId,
+      archived.order_id,
+      archived.id,
+      archived["Order ID"],
+    ]);
+  }
+  for (var i = 0; i < candidates.length; i++) {
+    var value = candidates[i];
+    if (value !== undefined && value !== null && String(value).trim() !== "") {
+      return String(value).trim();
+    }
+  }
+  return "";
 }
 
 /* Resolves whichever identifier the caller has across every known spelling
@@ -1699,22 +1796,370 @@ function updateOrderPaymentStatus_(orderId, status) {
   });
 }
 
+/* ---------------- full order snapshot helpers ---------------- */
+
+function parseOrderSnapshotJson_(value) {
+  if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  if (typeof value !== "string" || !value.trim()) return null;
+  try {
+    var parsed = JSON.parse(value);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function orderDateText_(value) {
+  if (value === null || value === undefined) return "";
+  if (Object.prototype.toString.call(value) === "[object Date]") {
+    try {
+      return value.toISOString();
+    } catch (err) {
+      return String(value);
+    }
+  }
+  return String(value);
+}
+
+/* Builds the canonical full order object stored in "Order Snapshot".
+   Priority: explicit nested orderSnapshot > supplied order fields > fallback
+   live/archived row cells. Internal underscore flags are never persisted. */
+function buildOrderSnapshot_(order, fallbackRow) {
+  var source =
+    order && typeof order === "object" && !Array.isArray(order) ? order : {};
+  var nested =
+    source.orderSnapshot &&
+    typeof source.orderSnapshot === "object" &&
+    !Array.isArray(source.orderSnapshot)
+      ? source.orderSnapshot
+      : null;
+  var row =
+    fallbackRow && typeof fallbackRow === "object" && !Array.isArray(fallbackRow)
+      ? fallbackRow
+      : null;
+  var snapshot = {};
+  var copyInto = function (input) {
+    if (!input || typeof input !== "object") return;
+    for (var key in input) {
+      if (!Object.prototype.hasOwnProperty.call(input, key)) continue;
+      if (key.charAt(0) === "_") continue;
+      var norm = normalizeKey_(key);
+      if (norm === "ordersnapshot" || norm === "snapshot") continue;
+      snapshot[key] = input[key];
+    }
+  };
+  copyInto(row);
+  copyInto(source);
+  copyInto(nested);
+
+  var items = pick_(snapshot, ["items", "Items Purchased", "Items"], []);
+  var total = Number(
+    pick_(snapshot, ["totalAED", "total", "totalAmount", "total_aed", "Total Amount"], 0)
+  );
+  var createdAt = orderDateText_(
+    pick_(snapshot, ["createdAt", "created_at", "Date", "date", "timestamp", "orderDate", "order_date"], "")
+  );
+  var completedAt = orderDateText_(
+    pick_(snapshot, ["completedAt", "completed_at", "Completed At"], "")
+  );
+
+  snapshot.orderId = String(
+    pick_(snapshot, ["orderId", "order_id", "Order ID"], "") || ""
+  ).trim();
+  snapshot.customerName = pick_(
+    snapshot,
+    ["customerName", "Customer Name", "customer", "name"],
+    "N/A"
+  );
+  snapshot.email = pick_(snapshot, ["email", "Email"], "N/A");
+  snapshot.phone = pick_(snapshot, ["phone", "Phone"], "N/A");
+  snapshot.address = pick_(
+    snapshot,
+    ["address", "Delivery Address", "deliveryAddress", "Address"],
+    "N/A"
+  );
+  snapshot.items = items;
+  snapshot.totalAED = isFinite(total) ? total : 0;
+  snapshot.status = String(pick_(snapshot, ["status", "Status"], "Pending") || "Pending");
+  snapshot.createdAt = createdAt;
+  if (!snapshot.date) snapshot.date = createdAt;
+  snapshot.payment = pick_(snapshot, ["payment", "Payment"], "");
+  snapshot.paymentMethod = pick_(
+    snapshot,
+    ["paymentMethod", "payment_method", "Payment Method"],
+    ""
+  );
+  snapshot.paymentStatus = pick_(
+    snapshot,
+    ["paymentStatus", "payment_status", "Payment Status"],
+    ""
+  );
+  snapshot.requestedDeliveryDate = pick_(
+    snapshot,
+    ["requestedDeliveryDate", "requested_delivery_date", "Requested Delivery Date"],
+    ""
+  );
+  snapshot.currencyAtOrder = pick_(
+    snapshot,
+    ["currencyAtOrder", "currency_at_order", "Currency", "currency"],
+    ""
+  );
+  if (completedAt) snapshot.completedAt = completedAt;
+  return snapshot;
+}
+
+/* Keeps the JSON well inside the 45k Google Sheets cell cap. Oversized
+   values are trimmed first; the snapshot is never silently dropped. */
+function serializeOrderSnapshot_(snapshot) {
+  var text = "";
+  try {
+    text = JSON.stringify(snapshot);
+  } catch (err) {
+    text = "";
+  }
+  if (!text) text = "{}";
+  if (text.length <= SHEETS_TEXT_LIMIT) return text;
+  var trim = function (value) {
+    if (typeof value === "string") {
+      return value.length > 4000 ? value.slice(0, 4000) : value;
+    }
+    if (Array.isArray(value)) {
+      return value.map(function (item) {
+        return trim(item);
+      });
+    }
+    if (value && typeof value === "object") {
+      var copy = {};
+      for (var key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key)) copy[key] = trim(value[key]);
+      }
+      return copy;
+    }
+    return value;
+  };
+  try {
+    text = JSON.stringify(trim(snapshot));
+  } catch (err2) {
+    text = "";
+  }
+  if (text.length <= SHEETS_TEXT_LIMIT) return text;
+  try {
+    text = JSON.stringify({
+      orderId: snapshot.orderId,
+      customerName: snapshot.customerName,
+      email: snapshot.email,
+      phone: snapshot.phone,
+      address: snapshot.address,
+      items: snapshot.items,
+      totalAED: snapshot.totalAED,
+      status: snapshot.status,
+      createdAt: snapshot.createdAt,
+      completedAt: snapshot.completedAt || "",
+      payment: snapshot.payment,
+      paymentMethod: snapshot.paymentMethod,
+      paymentStatus: snapshot.paymentStatus,
+      requestedDeliveryDate: snapshot.requestedDeliveryDate,
+      currencyAtOrder: snapshot.currencyAtOrder,
+    });
+  } catch (err3) {
+    text = "{}";
+  }
+  return safeSheetText_(text) || "{}";
+}
+
+function buildArchivedOrderRecord_(snapshot, orderId, completedAt) {
+  var items = snapshot.items;
+  var total = Number(snapshot.totalAED);
+  return {
+    "Order ID": orderId,
+    "Customer Name": snapshot.customerName || "N/A",
+    Email: snapshot.email || "N/A",
+    Phone: snapshot.phone || "N/A",
+    "Items Purchased":
+      items && typeof items === "object"
+        ? JSON.stringify(items)
+        : items === "" || items === undefined || items === null
+          ? "N/A"
+          : String(items),
+    "Total Amount": isFinite(total) ? total : 0,
+    "Delivery Address": snapshot.address || "N/A",
+    Status: "Completed",
+    Date: snapshot.createdAt || snapshot.date || new Date().toISOString(),
+    Payment: snapshot.payment || "",
+    "Payment Method": snapshot.paymentMethod || "",
+    "Requested Delivery Date": snapshot.requestedDeliveryDate || "",
+    Currency: snapshot.currencyAtOrder || "",
+    "Payment Status": snapshot.paymentStatus || "",
+    "Completed At": completedAt,
+    "Order Snapshot": serializeOrderSnapshot_(snapshot),
+  };
+}
+
+/* Builds a live Orders row from a stored snapshot, carrying every canonical
+   and extended field (payment, delivery date, currency, status, items). */
+function buildLiveOrderRecord_(snapshot, orderId) {
+  var items = snapshot.items;
+  var itemsCell =
+    items && typeof items === "object"
+      ? JSON.stringify(items)
+      : items === "" || items === undefined || items === null
+        ? "N/A"
+        : String(items);
+  var total = Number(snapshot.totalAED);
+  total = isFinite(total) ? total : 0;
+  var createdAt = orderDateText_(
+    snapshot.createdAt !== undefined && snapshot.createdAt !== ""
+      ? snapshot.createdAt
+      : snapshot.date !== undefined
+        ? snapshot.date
+        : new Date().toISOString()
+  ) || new Date().toISOString();
+  var customerName = snapshot.customerName || "N/A";
+  var email = snapshot.email || "N/A";
+  var phone = snapshot.phone || "N/A";
+  var address = snapshot.address || "N/A";
+  var status = String(snapshot.status || "Pending");
+  return {
+    "Order ID": orderId,
+    orderId: orderId,
+    "Customer Name": customerName,
+    customerName: customerName,
+    "Email": email,
+    email: email,
+    "Phone": phone,
+    phone: phone,
+    "Items Purchased": itemsCell,
+    Items: itemsCell,
+    items: itemsCell,
+    "Total Amount": total,
+    Total: total,
+    total: total,
+    totalAmount: total,
+    totalAED: total,
+    "Delivery Address": address,
+    Address: address,
+    address: address,
+    "Status": status,
+    status: status,
+    "Date": createdAt,
+    date: createdAt,
+    createdAt: createdAt,
+    Payment: snapshot.payment || "",
+    payment: snapshot.payment || "",
+    "Payment Method": snapshot.paymentMethod || "",
+    paymentMethod: snapshot.paymentMethod || "",
+    "Requested Delivery Date": snapshot.requestedDeliveryDate || "",
+    requestedDeliveryDate: snapshot.requestedDeliveryDate || "",
+    Currency: snapshot.currencyAtOrder || "",
+    currencyAtOrder: snapshot.currencyAtOrder || "",
+    "Payment Status": snapshot.paymentStatus || "",
+    paymentStatus: snapshot.paymentStatus || "",
+  };
+}
+
+/* Upserts the restored order into the live Orders tab. Ensures extended
+   headers exist before writing so payment/delivery metadata is not dropped
+   on legacy sheets. */
+function writeRestoredOrderRow_(sheet, snapshot, orderId) {
+  var record = buildLiveOrderRecord_(snapshot, orderId);
+  if (!headers_(sheet).length) {
+    sheet.getRange(1, 1, 1, ORDER_HEADERS.length).setValues([ORDER_HEADERS]);
+  }
+  var extended = [
+    "Payment",
+    "Payment Method",
+    "Requested Delivery Date",
+    "Currency",
+    "Payment Status",
+  ];
+  for (var e = 0; e < extended.length; e++) {
+    var header = extended[e];
+    if (!record[header]) continue;
+    if (columnByNames_(sheet, [header]) === -1) {
+      sheet.getRange(1, sheet.getLastColumn() + 1).setValue(header).setFontWeight("bold");
+    }
+  }
+  var head = headers_(sheet);
+  var existingRow = findOrderRow_(sheet, orderId);
+  if (existingRow) {
+    for (var c = 0; c < head.length; c++) {
+      var value = matchRecordKey_(record, head[c]);
+      if (value === undefined) continue;
+      sheet.getRange(existingRow, c + 1).setValue(safeSheetValue_(value));
+    }
+  } else {
+    appendByHeaders_(sheet, record);
+  }
+  SpreadsheetApp.flush();
+}
+
+/* Server-side safety net for deleteOrder_: if the live row is present and the
+   archived record was not permanently tombstoned, capture its full snapshot
+   into Archived Orders before the live row is removed. */
+function archiveLiveOrderRowIfNeeded_(liveRowObj, orderId) {
+  if (!liveRowObj) return false;
+  if (tombstoneFor_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, orderId)) return false;
+  var sheet = ensureArchivedOrdersSheet_();
+  var snapshot = buildOrderSnapshot_(liveRowObj);
+  snapshot.orderId = orderId;
+  var existing = findOrderRow_(sheet, orderId);
+  if (existing) {
+    var head = headers_(sheet);
+    var current = rowObject_(
+      head,
+      sheet.getRange(existing, 1, 1, head.length).getValues()[0]
+    );
+    if (!parseOrderSnapshotJson_(pick_(current, ["Order Snapshot", "orderSnapshot", "order_snapshot"], ""))) {
+      var existingCompletedAt = String(
+        pick_(current, ["Completed At", "completed_at"], "") || snapshot.completedAt || new Date().toISOString()
+      );
+      snapshot.completedAt = snapshot.completedAt || existingCompletedAt;
+      if (
+        setCellByNames_(
+          sheet,
+          existing,
+          ["Order Snapshot", "orderSnapshot", "order_snapshot"],
+          serializeOrderSnapshot_(snapshot)
+        )
+      ) {
+        SpreadsheetApp.flush();
+        bumpRevision_();
+      }
+    }
+    return false;
+  }
+  var completedAt = snapshot.completedAt || new Date().toISOString();
+  snapshot.completedAt = completedAt;
+  appendByHeaders_(sheet, buildArchivedOrderRecord_(snapshot, orderId, completedAt));
+  SpreadsheetApp.flush();
+  return true;
+}
+
 function deleteOrder_(orderId) {
   return withLock_(function () {
     /* ID-based, never index-based: row numbers shift after every delete, so
        the client always sends the Order ID and the row is re-resolved here
        at write time across all known ID columns (Order ID / OrderID / id /
-       Column A/B fallback) with normalized comparison. A persistent
+       Column A/B fallback) with normalized comparison. Before the live row
+       leaves, its full snapshot is archived into Archived Orders unless that
+       ID was permanently deleted from the Monthly Report. A persistent order
        tombstone is always registered (even when the live row is already
-       gone), so stale caches/polls can never resurrect the order and a
-       retried delete is idempotent. */
+       gone), so stale caches/polls can never resurrect it and retries are
+       idempotent. */
     var raw = String(orderId === undefined || orderId === null ? "" : orderId).trim();
     if (!raw) throw new Error("deleteOrder needs an orderId.");
     var sheet = ordersSheet_();
     var row = findOrderRow_(sheet, raw);
     if (row) {
+      var head = headers_(sheet);
+      var liveRowObj = rowObject_(
+        head,
+        sheet.getRange(row, 1, 1, head.length).getValues()[0]
+      );
+      archiveLiveOrderRowIfNeeded_(liveRowObj, raw);
       sheet.deleteRow(row);
       SpreadsheetApp.flush();
+      bumpRevision_();
     }
     registerTombstone_(TOMBSTONE_TYPE_.ORDER, raw, "deleteOrder", row || "");
     return String(raw);
@@ -1771,19 +2216,34 @@ function readArchivedOrderRows_() {
 }
 
 /* Files an order into the server-side Archived Orders tab (upsert keyed by
-   Order ID, so retries are idempotent) and, when the live row still exists,
-   marks it delivered so a stale fetch cannot resurrect it as pending. The
-   live row is deleted separately by the dashboard once this succeeds. */
+   Order ID, so retries are idempotent), persists its full Order Snapshot JSON,
+   and, when the live row still exists, marks it delivered so a stale fetch
+   cannot resurrect it as pending. A permanently deleted (tombstoned) archived
+   order is refused so a stale retry can never resurrect it. */
 function archiveOrder_(order) {
   return withLock_(function () {
-    order = order && typeof order === "object" ? order : {};
+    order = order && typeof order === "object" && !Array.isArray(order) ? order : {};
     var orderId = String(
       pick_(order, ["orderId", "order_id", "Order ID"], "") || ""
     ).trim();
     if (!orderId) throw new Error("archiveOrder needs an orderId.");
 
+    if (tombstoneFor_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, orderId)) {
+      throw new Error(
+        "Order id " + orderId + " was permanently deleted and cannot be archived."
+      );
+    }
+
     var liveSheet = ordersSheet_();
     var liveRow = findOrderRow_(liveSheet, orderId);
+    var liveRowObj = null;
+    if (liveRow) {
+      var liveHead = headers_(liveSheet);
+      liveRowObj = rowObject_(
+        liveHead,
+        liveSheet.getRange(liveRow, 1, 1, liveHead.length).getValues()[0]
+      );
+    }
     var markLiveDelivered = function () {
       /* Never touch a tombstoned live order (a deleted order must stay gone). */
       if (!liveRow || tombstoneFor_(TOMBSTONE_TYPE_.ORDER, orderId)) return;
@@ -1793,18 +2253,38 @@ function archiveOrder_(order) {
     };
 
     var sheet = ensureArchivedOrdersSheet_();
+    var head = headers_(sheet);
     var existing = findOrderRow_(sheet, orderId);
     if (existing) {
-      markLiveDelivered();
-      /* Explicit admin re-file clears any archivedOrder tombstone so a
-         rolled-back filing can be retried for the same Order ID. */
-      clearTombstone_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, orderId);
-      SpreadsheetApp.flush();
-      var head = headers_(sheet);
       var current = rowObject_(
         head,
         sheet.getRange(existing, 1, 1, head.length).getValues()[0]
       );
+      /* Backfill legacy rows that predate the Order Snapshot column. Existing
+         snapshots are never rewritten on retries. */
+      if (!parseOrderSnapshotJson_(pick_(current, ["Order Snapshot", "orderSnapshot", "order_snapshot"], ""))) {
+        var existingCompletedAt = String(
+          pick_(current, ["Completed At", "completed_at"], "") ||
+            pick_(order, ["completedAt", "completed_at", "Completed At"], "") ||
+            new Date().toISOString()
+        );
+        var backfilled = buildOrderSnapshot_(order, liveRowObj || current);
+        backfilled.orderId = orderId;
+        backfilled.completedAt = backfilled.completedAt || existingCompletedAt;
+        if (
+          setCellByNames_(
+            sheet,
+            existing,
+            ["Order Snapshot", "orderSnapshot", "order_snapshot"],
+            serializeOrderSnapshot_(backfilled)
+          )
+        ) {
+          SpreadsheetApp.flush();
+          bumpRevision_();
+        }
+      }
+      markLiveDelivered();
+      SpreadsheetApp.flush();
       return {
         orderId: orderId,
         status: String(pick_(current, ["Status"], "Completed")),
@@ -1813,47 +2293,16 @@ function archiveOrder_(order) {
       };
     }
 
-    var items = pick_(order, ["items", "Items Purchased", "Items"], []);
-    var total = Number(
-      pick_(order, ["totalAED", "total", "totalAmount", "total_aed", "Total Amount"], 0)
-    );
     var completedAt = String(
-      pick_(order, ["completedAt", "completed_at", "Completed At"], new Date().toISOString()) ||
+      pick_(order, ["completedAt", "completed_at", "Completed At"], "") ||
         new Date().toISOString()
     );
-    var record = {
-      "Order ID": orderId,
-      "Customer Name": pick_(
-        order,
-        ["customerName", "Customer Name", "customer", "name"],
-        "N/A"
-      ),
-      Email: pick_(order, ["email", "Email"], "N/A"),
-      Phone: pick_(order, ["phone", "Phone"], "N/A"),
-      "Items Purchased":
-        typeof items === "object" ? JSON.stringify(items) : items === "" ? "N/A" : String(items),
-      "Total Amount": isFinite(total) ? total : 0,
-      "Delivery Address": pick_(
-        order,
-        ["address", "Delivery Address", "deliveryAddress", "Address"],
-        "N/A"
-      ),
-      Status: "Completed",
-      Date: pick_(order, ["date", "createdAt", "created_at", "Date"], new Date().toISOString()),
-      Payment: pick_(order, ["payment", "Payment"], ""),
-      "Payment Method": pick_(order, ["paymentMethod", "payment_method", "Payment Method"], ""),
-      "Requested Delivery Date": pick_(
-        order,
-        ["requestedDeliveryDate", "requested_delivery_date", "Requested Delivery Date"],
-        ""
-      ),
-      Currency: pick_(order, ["currencyAtOrder", "currency", "Currency"], ""),
-      "Payment Status": pick_(order, ["paymentStatus", "payment_status", "Payment Status"], ""),
-      "Completed At": completedAt,
-    };
+    var snapshot = buildOrderSnapshot_(order, liveRowObj);
+    snapshot.orderId = orderId;
+    snapshot.completedAt = snapshot.completedAt || completedAt;
+    var record = buildArchivedOrderRecord_(snapshot, orderId, completedAt);
     appendByHeaders_(sheet, record);
     SpreadsheetApp.flush();
-    clearTombstone_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, orderId);
     markLiveDelivered();
     SpreadsheetApp.flush();
     bumpRevision_();
@@ -1861,18 +2310,108 @@ function archiveOrder_(order) {
   });
 }
 
+/* Explicit admin Restore from Monthly Report: writes the stored snapshot back
+   into the live Orders tab, clears the live order tombstone, and removes the
+   archived row. Permanently deleted archived orders stay refused. */
+function restoreArchivedOrder_(payload) {
+  return withLock_(function () {
+    if (typeof payload === "string") payload = { orderId: payload };
+    payload = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+    var raw = orderIdFromPayload_(payload);
+    if (!raw) throw new Error("restoreArchivedOrder needs an orderId.");
+    if (tombstoneFor_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, raw)) {
+      throw new Error(
+        "Archived order " + raw + " was permanently deleted and cannot be restored."
+      );
+    }
+    var sheet = archivedOrdersSheet_();
+    var row = sheet ? findOrderRow_(sheet, raw) : null;
+    var rowObj = null;
+    if (row) {
+      var head = headers_(sheet);
+      rowObj = rowObject_(
+        head,
+        sheet.getRange(row, 1, 1, head.length).getValues()[0]
+      );
+    }
+    var rowSnapshot = rowObj
+      ? parseOrderSnapshotJson_(
+          pick_(rowObj, ["Order Snapshot", "orderSnapshot", "order_snapshot"], "")
+        )
+      : null;
+    var suppliedSnapshot = null;
+    if (payload.orderSnapshot !== undefined && payload.orderSnapshot !== "") {
+      suppliedSnapshot = parseOrderSnapshotJson_(payload.orderSnapshot);
+    } else if (payload.snapshot !== undefined && payload.snapshot !== "") {
+      suppliedSnapshot = parseOrderSnapshotJson_(payload.snapshot);
+    } else if (payload.order && typeof payload.order === "object") {
+      suppliedSnapshot =
+        parseOrderSnapshotJson_(payload.order.orderSnapshot) ||
+        parseOrderSnapshotJson_(payload.order);
+    }
+    if (!rowObj && !rowSnapshot && !suppliedSnapshot) {
+      throw new Error("No archived order with id " + raw + ".");
+    }
+    var snapshot = buildOrderSnapshot_(rowSnapshot || suppliedSnapshot || {}, rowObj);
+    snapshot.orderId = raw;
+    var liveSheet = ordersSheet_();
+    writeRestoredOrderRow_(liveSheet, snapshot, raw);
+    if (row) {
+      sheet.deleteRow(row);
+      SpreadsheetApp.flush();
+    }
+    var clearedOrder = clearTombstone_(TOMBSTONE_TYPE_.ORDER, raw);
+    SpreadsheetApp.flush();
+    bumpRevision_();
+    return {
+      orderId: raw,
+      order: snapshot,
+      clearedOrderTombstone: clearedOrder === true,
+    };
+  });
+}
+
+/* Rollback/undo of a filing that never completed: removes the archived row
+   without creating a tombstone, so the same Order ID can be archived again. */
+function removeArchivedOrder_(orderId) {
+  return withLock_(function () {
+    if (orderId && typeof orderId === "object") orderId = orderIdFromPayload_(orderId);
+    var raw = String(orderId === undefined || orderId === null ? "" : orderId).trim();
+    if (!raw) throw new Error("removeArchivedOrder needs an orderId.");
+    var sheet = archivedOrdersSheet_();
+    var row = sheet ? findOrderRow_(sheet, raw) : null;
+    if (row) {
+      sheet.deleteRow(row);
+      SpreadsheetApp.flush();
+      bumpRevision_();
+    }
+    return { orderId: raw, removed: Boolean(row) };
+  });
+}
+
+/* Monthly Report Permanent Delete: removes the archived row AND any live copy,
+   and registers both archived and live tombstones so neither this ID nor its
+   snapshot can ever be resurrected. Idempotent on retries. */
 function deleteArchivedOrder_(orderId) {
   return withLock_(function () {
     var raw = String(orderId === undefined || orderId === null ? "" : orderId).trim();
     if (!raw) throw new Error("deleteArchivedOrder needs an orderId.");
     var sheet = archivedOrdersSheet_();
     var row = sheet ? findOrderRow_(sheet, raw) : null;
+    var liveSheet = ordersSheet_();
+    var liveRow = liveSheet ? findOrderRow_(liveSheet, raw) : null;
+    /* Tombstone first so a partial failure fails closed (hidden, not lost). */
+    registerTombstone_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, raw, "deleteArchivedOrder", row || "");
+    registerTombstone_(TOMBSTONE_TYPE_.ORDER, raw, "deleteArchivedOrder", liveRow || "");
     if (row) {
       sheet.deleteRow(row);
       SpreadsheetApp.flush();
     }
-    /* Always tombstone (idempotent retry), even if the row was already gone. */
-    registerTombstone_(TOMBSTONE_TYPE_.ARCHIVED_ORDER, raw, "deleteArchivedOrder", row || "");
+    if (liveRow) {
+      liveSheet.deleteRow(liveRow);
+      SpreadsheetApp.flush();
+    }
+    if (row || liveRow) bumpRevision_();
     return raw;
   });
 }
@@ -3374,6 +3913,41 @@ function listProductBackups_(payload) {
     }
   }
   return result;
+}
+
+/* Explicit admin Permanent Delete of ONE Product Backups snapshot row.
+   This is the only server path that removes a snapshot from the append-only
+   Product Backups tab; it never runs during sync/cleanup and is idempotent so
+   a stale client can safely retry after the row is already gone. */
+function deleteProductBackup_(payload) {
+  return withLock_(function () {
+    payload = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
+    var nested =
+      payload.snapshot && typeof payload.snapshot === "object" && !Array.isArray(payload.snapshot)
+        ? payload.snapshot
+        : null;
+    var snapshotId = String(
+      pick_(payload, ["snapshotId", "snapshot_id", "id", "Snapshot ID"], "") ||
+        (nested ? pick_(nested, ["snapshotId", "snapshot_id", "id", "Snapshot ID"], "") : "")
+    ).trim();
+    if (!snapshotId) throw new Error("deleteProductBackup needs a snapshotId.");
+    var sheet = backupsSheet_();
+    if (!sheet) return { snapshotId: snapshotId, deleted: false, alreadyGone: true };
+    var row = findRowBy_(sheet, "Snapshot ID", snapshotId);
+    if (!row) return { snapshotId: snapshotId, deleted: false, alreadyGone: true };
+    var head = headers_(sheet);
+    var rowObj = rowObject_(head, sheet.getRange(row, 1, 1, head.length).getValues()[0]);
+    sheet.deleteRow(row);
+    SpreadsheetApp.flush();
+    bumpRevision_();
+    return {
+      snapshotId: snapshotId,
+      deleted: true,
+      alreadyGone: false,
+      productId: String(pick_(rowObj, ["Product ID", "productId"], "")).trim(),
+      action: String(pick_(rowObj, ["Action", "action"], "")).trim(),
+    };
+  });
 }
 
 function verifyProduct_(payload) {
