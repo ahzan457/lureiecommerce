@@ -8419,8 +8419,10 @@
       );
     };
 
+    /* Returns true when a safe attempt fitted, false when a valid attempt was
+       too large, or -1 when encoding itself failed (skip to a smaller edge). */
     var tryEncode = function (edge, quality) {
-      if (abortEncoding) return false;
+      if (abortEncoding) return -1;
       var attempt = null;
       try {
         attempt = encodeCanvasAt(image, edge, quality);
@@ -8430,7 +8432,7 @@
       if (!isUsableAttempt(attempt)) {
         failures += 1;
         if (failures >= 8) abortEncoding = true;
-        return false;
+        return -1;
       }
       failures = 0;
       if (attempt.dataUrl.length <= safeChars) {
@@ -8464,8 +8466,10 @@
 
     for (var e = 0; e < primaryEdges.length && !abortEncoding; e++) {
       for (var qIndex = 0; qIndex < qualities.length && !abortEncoding; qIndex++) {
-        if (tryEncode(primaryEdges[e], qualities[qIndex])) {
-          if (bestSafe.bytes <= targetBytes) return bestSafe.dataUrl;
+        var primaryResult = tryEncode(primaryEdges[e], qualities[qIndex]);
+        if (primaryResult === -1) break;
+        if (primaryResult === true && bestSafe.bytes <= targetBytes) {
+          return bestSafe.dataUrl;
         }
       }
     }
@@ -8478,9 +8482,9 @@
     var emergencyQualities = [ultraQuality, 0.3, 0.25, 0.2, 0.15, 0.11, 0.08, 0.05, 0.03, 0.01];
     for (var ee = 0; ee < emergencyEdges.length && !abortEncoding; ee++) {
       for (var eq = 0; eq < emergencyQualities.length && !abortEncoding; eq++) {
-        if (tryEncode(emergencyEdges[ee], emergencyQualities[eq])) {
-          return bestSafe.dataUrl;
-        }
+        var emergencyResult = tryEncode(emergencyEdges[ee], emergencyQualities[eq]);
+        if (emergencyResult === -1) break;
+        if (emergencyResult === true) return bestSafe.dataUrl;
       }
     }
 
