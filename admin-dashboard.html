@@ -2766,7 +2766,7 @@
          unavailable. Mirrors gasRequest's timeout, status, empty and HTML
          handling so a fallback can never surface a raw "Failed to fetch". */
       const dashboardFetchWithTimeout = async (url, options, timeoutMs, label) => {
-        const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 25000;
+        const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 12000;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), limit);
         try {
@@ -2934,7 +2934,7 @@
             response = await dashboardFetchWithTimeout(
               url,
               options,
-              25000,
+              12000,
               transport === "relay" ? "Lurei admin relay" : "Google Apps Script backend"
             );
           } catch (networkError) {
@@ -7356,8 +7356,8 @@ const exportCSV = () => {
           const backupHint = $("#vault-backup-hint");
           if (backupHint) {
             backupHint.textContent = backups.length
-              ? `${backups.length} immutable snapshot(s) in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes one from local Vault and the server Product Backups tab.`
-              : "Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes one from local Vault and the server Product Backups tab.";
+              ? `${backups.length} immutable snapshot(s) in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes the product's snapshots and every active/deleted server copy.`
+              : "Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes the product's snapshots and every active/deleted server copy.";
           }
 
           backups.forEach((snapshot) => {
@@ -7383,30 +7383,25 @@ const exportCSV = () => {
             restoreBtn.addEventListener("click", () => {
               if (restoreBtn.disabled) return;
               if (!window.confirm(
-                `Restore snapshot "${snapshot.snapshotId}" of "${title}" to the live catalogue and push it to the live server?\n\nA fresh backup snapshot is captured first; the restored product is verified on the server before success is reported.`
+                `Restore snapshot "${snapshot.snapshotId}" of "${title}" to the live catalogue and push it to the live server?\n\nA fresh backup snapshot is captured first and the restored product is queued for background live sync.`
               )) return;
               restoreBtn.disabled = true;
               Promise.resolve()
                 .then(() => catalogueApi.restoreFromBackup(snapshot.snapshotId))
-                .then(async (result) => {
-                  if (!result || result.ok !== true || result.synced !== true) {
-                    const reason = (result && result.error) || "Live server verification failed; queued for retry.";
-                    const message = `Snapshot "${snapshot.snapshotId}" restored locally but is NOT verified on the live server: ${reason}`;
+                .then((result) => {
+                  if (!result || result.ok !== true) {
+                    const reason = (result && result.error) || "Restore could not be completed.";
+                    const message = `Snapshot "${snapshot.snapshotId}" could not be restored: ${reason}`;
                     showDashboardError(message, "vault");
                     showToast(message);
                     return;
                   }
-                  if (result.product && result.product.id !== undefined && typeof catalogueApi.verifyLiveProduct === "function") {
-                    const liveProduct = await catalogueApi.verifyLiveProduct(result.product.id);
-                    if (!liveProduct) {
-                      const message = `Live server verification returned no product for restored snapshot "${snapshot.snapshotId}".`;
-                      showDashboardError(message, "vault");
-                      showToast(message);
-                      return;
-                    }
-                  }
                   clearDashboardError("vault");
-                  showToast(`"${title}" restored and verified on the live server.`);
+                  showToast(
+                    result.synced === true
+                      ? `"${title}" restored and synced to the live server.`
+                      : `"${title}" restored locally — live server sync queued.`
+                  );
                 })
                 .catch((error) => {
                   const message = "Restore failed: " + (error && error.message ? error.message : String(error));
@@ -7431,9 +7426,9 @@ const exportCSV = () => {
                 return;
               }
               if (!window.confirm(
-                `Permanently delete snapshot "${snapshot.snapshotId}" of "${title}"?\n\n` +
-                "This removes the snapshot from lurei_backup_vault and from the live server's Product Backups tab. " +
-                "The live product itself is not affected. This cannot be undone."
+                `Permanently delete "${title}" from the Storage Vault?\n\n` +
+                "This immediately removes every local snapshot, any active/recycle-bin copy and the product's snapshots, active Products rows and Deleted Records tombstone on the live server. " +
+                "This cannot be undone."
               )) return;
               deleteBtn.disabled = true;
               Promise.resolve()
@@ -7441,11 +7436,11 @@ const exportCSV = () => {
                 .then((result) => {
                   if (!result || result.ok !== true) {
                     throw new Error(
-                      (result && result.error) || "Server did not confirm snapshot deletion."
+                      (result && result.error) || "Permanent delete could not be completed."
                     );
                   }
                   clearDashboardError("vault");
-                  showToast(`Snapshot "${snapshot.snapshotId}" permanently deleted.`);
+                  showToast(`"${title}" permanently deleted locally — server purge queued.`);
                 })
                 .catch((error) => {
                   const message = "Permanent delete failed: " + (error && error.message ? error.message : String(error));
@@ -7474,7 +7469,7 @@ const exportCSV = () => {
           const statusMessage = String((syncStatus && syncStatus.message) || "");
           const pendingCount = pendingQueue.length;
           const label = state === "error"
-            ? "Live sync error"
+            ? "Sync pending retry"
             : state === "syncing"
               ? "Syncing"
               : state === "pending"
@@ -7545,25 +7540,20 @@ const exportCSV = () => {
               restoreBtn.disabled = true;
               Promise.resolve()
                 .then(() => catalogueApi.restoreFromBin(entry.id))
-                .then(async (result) => {
-                  if (!result || result.ok !== true || result.synced !== true) {
-                    const reason = (result && result.error) || "Live server verification failed; queued for retry.";
-                    const message = `"${record.title || "Product"}" restored locally but is NOT verified on the live server: ${reason}`;
+                .then((result) => {
+                  if (!result || result.ok !== true) {
+                    const reason = (result && result.error) || "Restore could not be completed.";
+                    const message = `"${record.title || "Product"}" could not be restored: ${reason}`;
                     showDashboardError(message, "vault");
                     showToast(message);
                     return;
                   }
-                  if (typeof catalogueApi.verifyLiveProduct === "function") {
-                    const liveProduct = await catalogueApi.verifyLiveProduct(entry.id);
-                    if (!liveProduct) {
-                      const message = `Live server verification returned no product for restored "${record.title || entry.id}".`;
-                      showDashboardError(message, "vault");
-                      showToast(message);
-                      return;
-                    }
-                  }
                   clearDashboardError("vault");
-                  showToast(`"${record.title || "Product"}" restored and verified on the live server.`);
+                  showToast(
+                    result.synced === true
+                      ? `"${record.title || "Product"}" restored and synced to the live server.`
+                      : `"${record.title || "Product"}" restored locally — live server sync queued.`
+                  );
                 })
                 .catch((error) => {
                   const message = "Restore failed: " + (error && error.message ? error.message : String(error));
@@ -7584,7 +7574,7 @@ const exportCSV = () => {
             purgeBtn.addEventListener("click", () => {
               if (purgeBtn.disabled) return;
               if (!window.confirm(
-                `Permanently delete "${record.title || "this product"}" from lurei_recycle_bin?\n\nThis is the only destructive step — the record cannot come back afterwards. A final immutable snapshot stays in lurei_backup_vault.`
+                `Permanently delete "${record.title || "this product"}"?\n\nThis immediately removes the recycle-bin record, every snapshot for this product and the active catalogue copy locally, then purges the product from the live server. The record cannot come back afterwards.`
               )) return;
               /* In-flight guard: a queued second click can never re-run
                  the wipe (the purge is idempotent, but the button is
@@ -7593,15 +7583,15 @@ const exportCSV = () => {
               Promise.resolve()
                 .then(() => catalogueApi.purgeFromBin(entry.id))
                 .then((result) => {
-                  if (!result || result.ok !== true || result.synced !== true) {
-                    const reason = (result && result.error) || "Live server delete failed; queued for retry.";
-                    const message = `"${record.title || "Product"}" deleted locally but is NOT yet removed from the live server: ${reason}`;
+                  if (!result || result.ok !== true) {
+                    const reason = (result && result.error) || "Permanent delete could not be completed.";
+                    const message = `"${record.title || "Product"}" could not be permanently deleted: ${reason}`;
                     showDashboardError(message, "vault");
                     showToast(message);
                     return;
                   }
                   clearDashboardError("vault");
-                  showToast(`"${record.title || "Product"}" permanently deleted and verified removed from the live server.`);
+                  showToast(`"${record.title || "Product"}" permanently deleted locally — server purge queued.`);
                 })
                 .catch((error) => {
                   const message = "Delete failed: " + (error && error.message ? error.message : String(error));
@@ -7676,7 +7666,7 @@ const exportCSV = () => {
             return;
           }
           if (!window.confirm(
-            `Permanently erase all ${bin.length} record(s) in lurei_recycle_bin?\n\nThey cannot be recovered afterwards; a final snapshot of each stays in lurei_backup_vault.`
+            `Permanently erase all ${bin.length} record(s) in lurei_recycle_bin?\n\nThis removes every local snapshot for these products and queues a full live server purge. They cannot be recovered afterwards.`
           )) return;
           if (!window.confirm("Final confirmation: erase the recycle bin contents permanently?")) return;
           emptyBinBtn.disabled = true;
@@ -7685,13 +7675,13 @@ const exportCSV = () => {
             .then((result) => {
               const failed = result && Array.isArray(result.failed) ? result.failed.length : 0;
               if (!result || result.ok !== true || failed > 0) {
-                const message = `Recycle bin purge incomplete: ${failed || "some"} item(s) could not be backed up or verified removed from the live server; check the sync queue and retry.`;
+                const message = `Recycle bin purge incomplete: ${failed || "some"} item(s) could not be wiped locally; check the sync queue and retry.`;
                 showDashboardError(message, "vault");
                 showToast(message);
                 return;
               }
               clearDashboardError("vault");
-              showToast("Recycle bin permanently emptied and live deletes verified.");
+              showToast("Recycle bin permanently emptied locally — server purge queued.");
             })
             .catch((error) => {
               const message = "Could not empty the bin: " + (error && error.message ? error.message : String(error));
@@ -7728,7 +7718,7 @@ const exportCSV = () => {
                 return;
               }
               clearDashboardError("vault");
-              showToast("Live sync complete — all queued changes verified on the live server.");
+              showToast("Live sync complete — all queued changes synced to the live server.");
             })
             .catch((error) => {
               const message = "Live sync retry failed: " + (error && error.message ? error.message : String(error));
@@ -8001,11 +7991,11 @@ const exportCSV = () => {
          panel current when it is open. */
       window.addEventListener("lurei-sync-status", (event) => {
         const status = event && event.detail ? event.detail : null;
-        if (status && status.state === "error") {
-          const message = "Catalogue live sync failed: " +
-            String(status.message || "change is backed up and queued; retry from Storage Vault.");
-          showDashboardError(message, "vault");
-        } else if (status && status.state === "synced") {
+        /* Background sync failures are non-blocking: the change is already
+           saved locally and queued for automatic retry. Only clear stale
+           errors once a full sync succeeds; the Storage Vault panel itself
+           shows the pending queue + retry state. */
+        if (status && status.state === "synced") {
           clearDashboardError("vault");
         }
         refreshStorageVaultIfVisible();

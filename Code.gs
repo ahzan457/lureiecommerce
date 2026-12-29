@@ -193,7 +193,7 @@ var TOMBSTONE_TYPE_ = {
   PRODUCT: "product",
 };
 var DATA_REVISION_PROPERTY_ = "LUREI_DATA_REVISION";
-var CODE_VERSION_ = "lurei-backend-2026-12-29-v7";
+var CODE_VERSION_ = "lurei-backend-2026-12-29-v8";
 
 /* Product image pipeline limits. Small data URLs stay inline; longer complete
    images are hosted in public Drive so Sheets never receives a truncated cell.
@@ -749,11 +749,15 @@ function performAdminAction_(action, payload) {
         status: "success",
         deletedId: removedBackup.snapshotId,
         snapshotId: removedBackup.snapshotId,
+        productId: removedBackup.productId || "",
         deleted: removedBackup.deleted,
         alreadyGone: removedBackup.alreadyGone,
+        removedSnapshots: removedBackup.removedSnapshots || 0,
+        removedActiveRows: removedBackup.removedActiveRows || 0,
+        removedTombstones: removedBackup.removedTombstones || 0,
         revision: dataRevision_(),
-        message: removedBackup.deleted
-          ? "Backup snapshot permanently deleted"
+        message: removedBackup.deleted || removedBackup.removedActiveRows || removedBackup.removedTombstones
+          ? "Backup snapshot and product records permanently deleted"
           : "Backup snapshot was already deleted",
       };
     }
@@ -5081,10 +5085,14 @@ function listProductBackups_(payload) {
   return result;
 }
 
-/* Explicit admin Permanent Delete of ONE Product Backups snapshot row.
-   This is the only server path that removes a snapshot from the append-only
-   Product Backups tab; it never runs during sync/cleanup and is idempotent so
-   a stale client can safely retry after the row is already gone. */
+/* Explicit admin Permanent Delete from the Storage Vault.
+   Removes the requested snapshot (and every sibling snapshot carrying the
+   same Product ID), then removes every active Products row and product
+   tombstone for that Product ID so no ghost copy can survive in the active
+   catalogue, Product Backups or Deleted Records tabs. This is the only server
+   path that deletes Product Backups rows; it never runs during sync/cleanup
+   and is idempotent so a stale client can safely retry after the rows are
+   already gone. */
 function deleteProductBackup_(payload) {
   return withLock_(function () {
     payload = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {};
@@ -5096,22 +5104,108 @@ function deleteProductBackup_(payload) {
       pick_(payload, ["snapshotId", "snapshot_id", "id", "Snapshot ID"], "") ||
         (nested ? pick_(nested, ["snapshotId", "snapshot_id", "id", "Snapshot ID"], "") : "")
     ).trim();
-    if (!snapshotId) throw new Error("deleteProductBackup needs a snapshotId.");
+    var requestedProductId = String(
+      pick_(payload, ["productId", "product_id", "Product ID"], "") ||
+        (nested ? pick_(nested, ["productId", "product_id", "Product ID"], "") : "")
+    ).trim();
+    if (!snapshotId && !requestedProductId) {
+      throw new Error("deleteProductBackup needs a snapshotId.");
+    }
     var sheet = backupsSheet_();
-    if (!sheet) return { snapshotId: snapshotId, deleted: false, alreadyGone: true };
-    var row = findRowBy_(sheet, "Snapshot ID", snapshotId);
-    if (!row) return { snapshotId: snapshotId, deleted: false, alreadyGone: true };
-    var head = headers_(sheet);
-    var rowObj = rowObject_(head, sheet.getRange(row, 1, 1, head.length).getValues()[0]);
-    sheet.deleteRow(row);
-    SpreadsheetApp.flush();
-    bumpRevision_();
+    var snapshotRows = [];
+    var foundSnapshotProductId = "";
+    var snapshotAction = "";
+    var snapshotProductTitle = "";
+    var head = [];
+    if (sheet && sheet.getLastRow() >= 2) {
+      head = headers_(sheet);
+      if (head.length) {
+        var values = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
+        for (var i = 0; i < values.length; i++) {
+          var rowObj = rowObject_(head, values[i]);
+          snapshotRows.push({
+            rowNumber: i + 2,
+            snapshotId: String(pick_(rowObj, ["Snapshot ID", "snapshotId", "id"], "")).trim(),
+            productId: String(pick_(rowObj, ["Product ID", "productId"], "")).trim(),
+            action: String(pick_(rowObj, ["Action", "action"], "")).trim(),
+            productTitle: String(pick_(rowObj, ["Product Title", "productTitle", "title"], "")).trim(),
+          });
+        }
+      }
+    }
+    var exactSnapshot = null;
+    for (var s = 0; s < snapshotRows.length; s++) {
+      if (snapshotId && normalizeId_(snapshotRows[s].snapshotId) === normalizeId_(snapshotId)) {
+        exactSnapshot = snapshotRows[s];
+        break;
+      }
+    }
+    if (exactSnapshot) {
+      foundSnapshotProductId = exactSnapshot.productId;
+      snapshotAction = exactSnapshot.action;
+      snapshotProductTitle = exactSnapshot.productTitle;
+    }
+    var targetProductId = foundSnapshotProductId || requestedProductId;
+    var backupRowsToDelete = [];
+    for (var b = 0; b < snapshotRows.length; b++) {
+      var candidate = snapshotRows[b];
+      var exactMatch = snapshotId && normalizeId_(candidate.snapshotId) === normalizeId_(snapshotId);
+      var productMatch =
+        targetProductId &&
+        candidate.productId &&
+        normalizeId_(candidate.productId) === normalizeId_(targetProductId);
+      if (exactMatch || productMatch) backupRowsToDelete.push(candidate.rowNumber);
+    }
+    var removedSnapshots = 0;
+    if (sheet && backupRowsToDelete.length) {
+      backupRowsToDelete.sort(function (a, b) { return b - a; });
+      for (var d = 0; d < backupRowsToDelete.length; d++) {
+        sheet.deleteRow(backupRowsToDelete[d]);
+        removedSnapshots++;
+      }
+      SpreadsheetApp.flush();
+    }
+    var removedActiveRows = 0;
+    var removedTombstones = 0;
+    if (targetProductId) {
+      var productsSheet = productsSheet_();
+      if (productsSheet && productsSheet.getLastRow() >= 2) {
+        var idCol = columnByNames_(productsSheet, [
+          "Product ID", "ID", "id", "product_id", "ProductID", "productId",
+          "SKU", "sku", "product_sku", "Product SKU", "itemId", "Item ID",
+        ]);
+        if (idCol !== -1) {
+          var idValues = productsSheet.getRange(2, idCol, productsSheet.getLastRow() - 1, 1).getValues();
+          var activeRowsToDelete = [];
+          for (var r = 0; r < idValues.length; r++) {
+            if (normalizeId_(idValues[r][0]) === normalizeId_(targetProductId)) {
+              activeRowsToDelete.push(r + 2);
+            }
+          }
+          for (var a = activeRowsToDelete.length - 1; a >= 0; a--) {
+            productsSheet.deleteRow(activeRowsToDelete[a]);
+            removedActiveRows++;
+          }
+          if (removedActiveRows) SpreadsheetApp.flush();
+        }
+      }
+      if (clearTombstone_(TOMBSTONE_TYPE_.PRODUCT, targetProductId)) {
+        removedTombstones = 1;
+      }
+    }
+    if (removedSnapshots || removedActiveRows || removedTombstones) {
+      bumpRevision_();
+    }
     return {
       snapshotId: snapshotId,
-      deleted: true,
-      alreadyGone: false,
-      productId: String(pick_(rowObj, ["Product ID", "productId"], "")).trim(),
-      action: String(pick_(rowObj, ["Action", "action"], "")).trim(),
+      deleted: removedSnapshots > 0,
+      alreadyGone: !(removedSnapshots || removedActiveRows || removedTombstones),
+      productId: targetProductId,
+      action: snapshotAction,
+      productTitle: snapshotProductTitle,
+      removedSnapshots: removedSnapshots,
+      removedActiveRows: removedActiveRows,
+      removedTombstones: removedTombstones,
     };
   });
 }

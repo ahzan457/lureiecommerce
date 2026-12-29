@@ -54,7 +54,10 @@
     /* Same-origin Vercel serverless relay (api/gas.js). Used only when the
        direct cross-origin Apps Script request is blocked by the browser. */
     APPS_SCRIPT_PROXY_PATH: "/api/gas",
-    REQUEST_TIMEOUT_MS: 25000,
+    REQUEST_TIMEOUT_MS: 15000,
+    /* Catalogue mutations run in the background; keep each relay attempt
+       short so a slow Apps Script cold start never stalls UI feedback. */
+    GAS_SYNC_TIMEOUT_MS: 9000,
     PAGE_SIZE: 4,
     CURRENCY_RATE: 26.08, // 1 AED = 26.08 INR
     CONTACT_EMAIL: "lureiaccessories@gmail.com",
@@ -581,7 +584,8 @@
     return payload;
   };
 
-  const gasRequest = async (action, body, withKey) => {
+  const gasRequest = async (action, body, withKey, options) => {
+    const opts = options && typeof options === "object" ? options : {};
     /* Admin actions fail fast unless this tab holds a server-issued token. */
     const runtimeToken = withKey ? readAdminToken() : "";
     if (withKey && !runtimeToken) {
@@ -678,7 +682,7 @@
 
       /* CORS-simple request: redirect:"follow", no custom preflight headers,
          text/plain;charset=utf-8 POST body so Apps Script can parse it. */
-      const options = sendBody
+      const requestOptions = sendBody
         ? {
             method: "POST",
             cache: "no-store",
@@ -700,8 +704,8 @@
       try {
         response = await fetchWithTimeout(
           endpoint,
-          options,
-          CONFIG.REQUEST_TIMEOUT_MS,
+          requestOptions,
+          Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : CONFIG.REQUEST_TIMEOUT_MS,
           transport === "proxy" ? "Lurei admin relay" : "Google Apps Script backend"
         );
       } catch (fetchError) {
@@ -836,18 +840,22 @@
 
     const attempt = async () => {
       const method = sendBody ? "POST" : "GET";
-      let directError = null;
+      const primary = opts.proxyFirst ? "proxy" : "direct";
+      const fallback = primary === "proxy" ? "direct" : "proxy";
+      let firstError = null;
       try {
-        return await executeTransport("direct", method);
+        return await executeTransport(primary, method);
       } catch (error) {
-        directError = error;
+        firstError = error;
       }
-      if (!isTransportFallbackError(directError)) throw directError;
+      if (!isTransportFallbackError(firstError)) throw firstError;
 
       try {
-        return await executeTransport("proxy", method);
-      } catch (proxyError) {
-        if (!isTransportFallbackError(proxyError)) throw proxyError;
+        return await executeTransport(fallback, method);
+      } catch (secondError) {
+        if (!isTransportFallbackError(secondError)) throw secondError;
+        const directError = primary === "direct" ? firstError : secondError;
+        const proxyError = primary === "proxy" ? firstError : secondError;
         const directCode = (directError && directError.code) || "NETWORK";
         const proxyCode = (proxyError && proxyError.code) || "NETWORK";
         /* If the relay is simply absent (static host without /api/gas), keep
@@ -895,11 +903,22 @@
     try {
       return await attempt();
     } catch (firstError) {
-      if (!isTransientGasError(firstError)) throw firstError;
+      if (opts.noRetry || !isTransientGasError(firstError)) throw firstError;
       await sleep(1000);
       return await attempt();
     }
   };
+
+  /* Catalogue mutations are optimistic: the local store/UI has already
+     committed, so live sync uses the same-origin relay first, a short timeout
+     and a single attempt. The background queue retries later without ever
+     stalling a save/delete/restore/exit flow. */
+  const gasSyncRequest = (action, body, withKey) =>
+    gasRequest(action, body, withKey, {
+      timeoutMs: CONFIG.GAS_SYNC_TIMEOUT_MS,
+      proxyFirst: true,
+      noRetry: true,
+    });
 
   const ADMIN_SESSION_KEY = "adminLoggedIn";
   const SESSION_DETAIL_KEY = "lurei_gas_admin_session";
@@ -1322,14 +1341,14 @@
     addProduct: (product, snapshot) => {
       const body = { product };
       if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
-      return gasRequest("addProduct", body, true);
+      return gasSyncRequest("addProduct", body, true);
     },
     updateProduct: (product, snapshot) => {
       const body = { product };
       if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
-      return gasRequest("updateProduct", body, true);
+      return gasSyncRequest("updateProduct", body, true);
     },
-    updateStock: (id, stock) => gasRequest("updateStock", { id, stock }, true),
+    updateStock: (id, stock) => gasSyncRequest("updateStock", { id, stock }, true),
 
     /* Explicit admin-only catalogue seed/sync helpers. With no argument the
        server uses its verified 50-row catalogue; supplied rows are validated
@@ -1354,7 +1373,7 @@
       const body = { id: id };
       if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
       try {
-        return await gasRequest("deleteProduct", body, true);
+        return await gasSyncRequest("deleteProduct", body, true);
       } catch (error) {
         if (/No product with id/i.test(String((error && error.message) || error || ""))) {
           return { ok: true, alreadyGone: true, deletedId: id };
@@ -1367,23 +1386,31 @@
        catalogue mutation records a snapshot before touching the live row;
        verification re-reads the persisted Products row after each write. */
     recordProductBackup: (snapshot) =>
-      gasRequest("recordProductBackup", { snapshot }, true),
-    listProductBackups: () => gasRequest("listProductBackups", null, true),
-    /* Explicit admin Permanent Delete of one Product Backups snapshot row. */
-    deleteProductBackup: async (snapshotId) => {
+      gasSyncRequest("recordProductBackup", { snapshot }, true),
+    listProductBackups: () => gasSyncRequest("listProductBackups", null, true),
+    /* Explicit admin Permanent Delete from the Storage Vault: removes every
+       snapshot for the product (or the requested snapshot), live Products rows
+       and product tombstones server-side. Accepts a productId when no snapshot
+       row is referenced (e.g. a recycle-bin permanent delete). */
+    deleteProductBackup: async (snapshotId, productId, productTitle) => {
       const id = String(snapshotId === undefined || snapshotId === null ? "" : snapshotId).trim();
-      if (!id) throw new Error("deleteProductBackup needs a snapshotId.");
-      return gasRequest("deleteProductBackup", { snapshotId: id }, true);
+      const pid = String(productId === undefined || productId === null ? "" : productId).trim();
+      if (!id && !pid) throw new Error("deleteProductBackup needs a snapshotId or productId.");
+      const body = {};
+      if (id) body.snapshotId = id;
+      if (pid) body.productId = pid;
+      if (productTitle) body.productTitle = String(productTitle);
+      return gasSyncRequest("deleteProductBackup", body, true);
     },
-    verifyProduct: (id) => gasRequest("verifyProduct", { id }, true),
+    verifyProduct: (id) => gasSyncRequest("verifyProduct", { id }, true),
     restoreProductBackup: (snapshotId) =>
-      gasRequest("restoreProductBackup", { snapshotId }, true),
+      gasSyncRequest("restoreProductBackup", { snapshotId }, true),
     /* Direct restore: atomically upserts the verified product payload into the
        live Products sheet and clears its tombstone. */
     restoreProduct: (product, snapshot) => {
       const body = { product };
       if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
-      return gasRequest("restoreProduct", body, true);
+      return gasSyncRequest("restoreProduct", body, true);
     },
   };
 
@@ -4980,20 +5007,23 @@
     }
   };
 
-  var queuePendingSync = function (productId, action, snapshotId) {
+  var queuePendingSync = function (productId, action, snapshotId, extra) {
     var queue = readSyncQueue();
-    var entry = {
-      queueId: "q-" + Date.now() + "-" + String(Math.floor(100000 + Math.random() * 900000)),
-      productId: String(productId === null || productId === undefined ? "" : productId).trim(),
-      action: String(action || "update"),
-      snapshotId: String(snapshotId || ""),
-      createdAt: new Date().toISOString(),
-      attempts: 0,
-      lastError: "",
-    };
+    var entry = Object.assign(
+      {
+        queueId: "q-" + Date.now() + "-" + String(Math.floor(100000 + Math.random() * 900000)),
+        productId: String(productId === null || productId === undefined ? "" : productId).trim(),
+        action: String(action || "update"),
+        snapshotId: String(snapshotId || ""),
+        createdAt: new Date().toISOString(),
+        attempts: 0,
+        lastError: "",
+      },
+      extra && typeof extra === "object" && !Array.isArray(extra) ? extra : {}
+    );
     queue.push(entry);
     writeSyncQueue(queue);
-    writeSyncStatus("pending", "Change queued for live server sync (" + queue.length + " pending).", {
+    writeSyncStatus("pending", "Saved locally — syncing in background (" + queue.length + " pending).", {
       pending: queue.length,
     });
     return entry;
@@ -5260,9 +5290,29 @@
   var syncEntryToServer = async function (entry) {
     var backend = requireLiveBackend();
     var productId = String(entry.productId || "").trim();
-    if (!productId) throw new Error("Sync queue entry has no product id.");
     var action = String(entry.action || "").trim().toLowerCase();
-    var snapshot = entry.snapshotId ? findBackupSnapshot(entry.snapshotId) : null;
+    var snapshotId = String(entry.snapshotId || "").trim();
+    if (action === "purge" || action === "delete-backup" || action === "deletebackup") {
+      if (typeof backend.deleteProductBackup !== "function") {
+        throw new Error("Live server does not support deleteProductBackup.");
+      }
+      if (!productId && !snapshotId) {
+        throw new Error("Purge queue entry has no snapshot or product id.");
+      }
+      var purgeResponse = await backend.deleteProductBackup(
+        snapshotId,
+        productId,
+        String(entry.productTitle || "")
+      );
+      return {
+        purged: true,
+        productId: productId || (purgeResponse && purgeResponse.productId) || "",
+        snapshotId: snapshotId,
+        response: purgeResponse,
+      };
+    }
+    if (!productId) throw new Error("Sync queue entry has no product id.");
+    var snapshot = snapshotId ? findBackupSnapshot(snapshotId) : null;
     if (!snapshot) {
       var fallbackProduct = findProductForSync(productId);
       if (fallbackProduct) {
@@ -5279,7 +5329,6 @@
       }
       var deleteResponse = await backend.deleteProduct(productId, snapshotPayload);
       await fallbackServerBackupIfNeeded(backend, snapshotPayload, deleteResponse);
-      await verifyLiveProductAbsent(productId);
       return { removed: true, productId: productId };
     }
     var current = findProductForSync(productId);
@@ -5298,9 +5347,12 @@
       }
       var restoreResponse = await backend.restoreProduct(payload, snapshotPayload);
       await fallbackServerBackupIfNeeded(backend, snapshotPayload, restoreResponse);
-      var restoredLive = await verifyLiveProductMatches(current, payload);
-      adoptVerifiedServerProduct(restoredLive, current);
-      return { product: restoredLive, productId: productId };
+      var restoredLive =
+        (restoreResponse && restoreResponse.product) ||
+        (restoreResponse && restoreResponse.restored && restoreResponse.restored.product) ||
+        null;
+      if (restoredLive) adoptVerifiedServerProduct(restoredLive, current);
+      return { product: restoredLive || current, productId: productId };
     }
     var mutationResponse = null;
     if (action === "add") {
@@ -5318,21 +5370,53 @@
       }
     }
     await fallbackServerBackupIfNeeded(backend, snapshotPayload, mutationResponse);
-    var live = await verifyLiveProductMatches(current, payload);
-    adoptVerifiedServerProduct(live, current);
-    return { product: live, productId: productId };
+    var live = mutationResponse && mutationResponse.product ? mutationResponse.product : null;
+    if (live) adoptVerifiedServerProduct(live, current);
+    return { product: live || current, productId: productId };
+  };
+
+  var backgroundRetryTimer = null;
+  var backgroundRetryDelayMs = 4000;
+  var resetBackgroundRetry = function () {
+    if (backgroundRetryTimer) clearTimeout(backgroundRetryTimer);
+    backgroundRetryTimer = null;
+    backgroundRetryDelayMs = 4000;
+  };
+  var armBackgroundRetry = function () {
+    if (backgroundRetryTimer) return;
+    if (!readSyncQueue().length) return;
+    if (!readAdminToken()) return;
+    var delay = backgroundRetryDelayMs;
+    backgroundRetryDelayMs = Math.min(30000, Math.round(backgroundRetryDelayMs * 1.6));
+    backgroundRetryTimer = setTimeout(function () {
+      backgroundRetryTimer = null;
+      if (!readSyncQueue().length) return;
+      if (!readAdminToken()) return;
+      schedulePendingSync();
+    }, delay);
   };
 
   var reconcilePendingLocked_ = async function () {
     var queue = readSyncQueue();
     if (!queue.length) {
+      resetBackgroundRetry();
       var currentStatus = readSyncStatus();
       if (currentStatus.state !== "synced" || Number(currentStatus.pending) !== 0) {
-        writeSyncStatus("synced", "All catalogue changes are verified on the live server.", {
+        writeSyncStatus("synced", "All catalogue changes are synced to the live server.", {
           pending: 0,
+          lastError: "",
+          failedProductId: "",
         });
       }
       return { ok: true, synced: 0, pending: 0 };
+    }
+    if (!readAdminToken()) {
+      writeSyncStatus(
+        "pending",
+        "Saved locally — admin sign-in required to sync changes to the live server.",
+        { pending: queue.length }
+      );
+      return { ok: true, synced: 0, pending: queue.length, needsAuth: true };
     }
     writeSyncStatus("syncing", "Syncing " + queue.length + " change(s) to the live server...", {
       pending: queue.length,
@@ -5359,13 +5443,18 @@
     var pending = readSyncQueue().length;
     if (failure) {
       var message = String((failure && failure.message) || failure || "Live sync failed.");
-      var label = failedEntry && failedEntry.productId ? "product #" + failedEntry.productId : "change";
+      var label =
+        failedEntry && failedEntry.productId
+          ? "product #" + failedEntry.productId
+          : failedEntry && failedEntry.action === "purge"
+            ? "snapshot purge"
+            : "change";
       writeSyncStatus(
         "error",
-        "Live sync failed for " + label + ": " + message +
-          " The change is saved in the backup vault and queued for retry.",
+        "Saved locally — live server sync for " + label + " is queued for automatic retry (" + message + ").",
         { pending: pending, lastError: message, failedProductId: failedEntry ? failedEntry.productId : "" }
       );
+      armBackgroundRetry();
       return {
         ok: false,
         synced: synced,
@@ -5374,7 +5463,8 @@
         failedProductId: failedEntry ? String(failedEntry.productId || "") : "",
       };
     }
-    writeSyncStatus("synced", "All catalogue changes are verified on the live server.", {
+    resetBackgroundRetry();
+    writeSyncStatus("synced", "All catalogue changes are synced to the live server.", {
       pending: 0,
       lastError: "",
       failedProductId: "",
@@ -5394,12 +5484,28 @@
 
   var schedulePendingSync = function () {
     try {
+      if (backgroundRetryTimer) {
+        clearTimeout(backgroundRetryTimer);
+        backgroundRetryTimer = null;
+      }
+      if (!readSyncQueue().length) {
+        return Promise.resolve({ ok: true, synced: 0, pending: 0 });
+      }
+      if (!readAdminToken()) {
+        writeSyncStatus(
+          "pending",
+          "Saved locally — admin sign-in required to sync changes to the live server.",
+          { pending: readSyncQueue().length }
+        );
+        return Promise.resolve({ ok: true, synced: 0, pending: readSyncQueue().length, needsAuth: true });
+      }
       var pendingPromise = reconcilePendingCatalogue();
       if (pendingPromise && typeof pendingPromise.catch === "function") {
         pendingPromise.catch(function () {});
       }
       return pendingPromise;
     } catch (error) {
+      armBackgroundRetry();
       return Promise.resolve({ ok: false, pending: readSyncQueue().length, error: String(error && error.message || error) });
     }
   };
@@ -5580,22 +5686,18 @@
       restoredFrom: snapshot && snapshot.snapshotId ? snapshot.snapshotId : "",
     });
     var restored = storeLocalRestoredProduct(clean, { snapshotId: snapshot ? snapshot.snapshotId : "" });
-    var entry = queuePendingSync(key, "restore", backup.snapshotId);
-    var syncResult = await reconcilePendingCatalogue();
-    if (syncResult && syncResult.ok) {
-      return { ok: true, synced: true, pending: 0, product: restored, snapshotId: backup.snapshotId };
-    }
-    var stillQueued = readSyncQueue().some(function (item) {
-      return String(item.queueId) === String(entry.queueId);
+    queuePendingSync(key, "restore", backup.snapshotId, {
+      productTitle: restored.title || "",
+      source: "storage-vault",
     });
+    schedulePendingSync();
     return {
-      ok: false,
+      ok: true,
       synced: false,
       pending: readSyncQueue().length,
       product: restored,
       snapshotId: backup.snapshotId,
-      queued: stillQueued,
-      error: (syncResult && syncResult.error) || "Restored locally but live server verification failed; queued for retry.",
+      queued: true,
     };
   };
 
@@ -5641,46 +5743,129 @@
     };
   };
 
-  /* Explicit admin-only Permanent Delete of one Storage Vault snapshot.
-     The vault never self-purges; this is the single deliberate exception.
-     The server Product Backups row is deleted first, then the local vault
-     entry is removed. A snapshot still referenced by a pending sync queue
-     entry cannot be deleted because the queue still needs that backup. */
+  /* Removes every local trace of a permanently deleted product: matching
+     backup-vault snapshots (and in-memory copies), active store row, recycle
+     bin entry, verified-vault safety copy and stale queued mutations. The
+     caller queues one background `purge` entry so the server wipes Product
+     Backups, active Products rows and product tombstones in a single call. */
+  var purgeLocalProductEverywhere = function (productId, snapshotId, productTitle, source) {
+    var key = String(productId === null || productId === undefined ? "" : productId).trim();
+    var snapKey = String(snapshotId === null || snapshotId === undefined ? "" : snapshotId).trim();
+    var title = String(productTitle || "").trim();
+    if (!key && !snapKey) return { removedSnapshots: 0, removedActive: 0 };
+
+    var vault = readBackupVault();
+    var removedSnapshotIds = {};
+    var remaining = vault.filter(function (entry) {
+      var entrySnap = String((entry && entry.snapshotId) || "").trim();
+      var entryProduct = entry && entry.product && typeof entry.product === "object" ? entry.product : {};
+      var entryId = String((entry && entry.productId) || entryProduct.id || "").trim();
+      var match = (snapKey && entrySnap === snapKey) || (key && entryId === key);
+      if (!match) return true;
+      if (entrySnap) removedSnapshotIds[entrySnap] = true;
+      if (!title) title = String((entry && entry.productTitle) || entryProduct.title || "").trim();
+      return false;
+    });
+    var removedSnapshots = vault.length - remaining.length;
+    if (removedSnapshots > 0) {
+      try {
+        localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(remaining));
+      } catch (storageError) {}
+    }
+
+    var transientKeys = Object.keys(transientBackupSnapshots);
+    transientKeys.forEach(function (id) {
+      var snap = transientBackupSnapshots[id];
+      var snapProd = snap && snap.product && typeof snap.product === "object" ? snap.product : {};
+      var snapProductId = String((snap && snap.productId) || snapProd.id || "").trim();
+      if (
+        removedSnapshotIds[id] ||
+        (snapKey && String(id) === snapKey) ||
+        (key && snapProductId === key)
+      ) {
+        delete transientBackupSnapshots[id];
+      }
+    });
+    transientBackupOrder = transientBackupOrder.filter(function (id) {
+      return Object.prototype.hasOwnProperty.call(transientBackupSnapshots, id);
+    });
+
+    var removedActive = 0;
+    if (key) {
+      var next = readStore();
+      next.products = next.products.filter(function (product) {
+        if (String(product.id) === key) {
+          removedActive++;
+          return false;
+        }
+        return true;
+      });
+      if (next.removed.indexOf(key) === -1) next.removed.push(key);
+      commit(next);
+      removeFromRecycleBin([key]);
+      purgeVerifiedRows_([key], title ? [title] : []);
+      addToPurgeRegistry([
+        {
+          id: key,
+          title: title,
+          reason: "permanent-delete",
+          source: String(source || "storage-vault"),
+        },
+      ]);
+    }
+
+    var queue = readSyncQueue().filter(function (entry) {
+      var entryId = String((entry && entry.productId) || "").trim();
+      var entrySnap = String((entry && entry.snapshotId) || "").trim();
+      if (key && entryId === key) return false;
+      if (snapKey && entrySnap === snapKey) return false;
+      return true;
+    });
+    writeSyncQueue(queue);
+
+    return {
+      removedSnapshots: removedSnapshots,
+      removedActive: removedActive,
+      productId: key,
+      productTitle: title,
+    };
+  };
+
+  /* Explicit admin-only Permanent Delete from the Storage Vault. Applies
+     immediately to the local store/vault/recycle bin, then queues a background
+     server purge that removes Product Backups rows, active Products rows and
+     product tombstones so no ghost copy can survive anywhere. */
   var deleteBackupSnapshot = async function (snapshotId) {
     var key = String(snapshotId === null || snapshotId === undefined ? "" : snapshotId).trim();
     if (!key) throw new Error("Permanent delete needs a snapshot id.");
-    var pendingRef = readSyncQueue().some(function (entry) {
-      return String((entry && entry.snapshotId) || "") === key;
+    var snapshot = findBackupSnapshot(key);
+    var product = snapshot && snapshot.product ? snapshot.product : null;
+    var productId = String(
+      (snapshot && snapshot.productId) || (product && product.id) || ""
+    ).trim();
+    var productTitle = String(
+      (snapshot && snapshot.productTitle) || (product && product.title) || ""
+    ).trim();
+    var purge = purgeLocalProductEverywhere(productId, key, productTitle, "storage-vault");
+    productId = purge.productId || productId;
+    productTitle = purge.productTitle || productTitle;
+    queuePendingSync(productId, "purge", key, {
+      productTitle: productTitle,
+      source: "storage-vault",
     });
-    if (pendingRef) {
-      throw new Error(
-        "Snapshot " + key + " is still referenced by a pending live-sync change. Retry sync first."
-      );
-    }
-    var backend = requireLiveBackend();
-    if (typeof backend.deleteProductBackup !== "function") {
-      throw new Error("Live server does not support deleteProductBackup.");
-    }
-    var response = await backend.deleteProductBackup(key);
-    var vault = readBackupVault();
-    var remaining = vault.filter(function (entry) {
-      return String(entry.snapshotId) !== key;
-    });
-    var removedLocal = remaining.length !== vault.length;
-    try {
-      localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(remaining));
-    } catch (error) {
-      throw new Error(
-        "Server snapshot was deleted but the local Storage Vault entry could not be updated: " +
-          String((error && error.message) || error)
-      );
-    }
+    schedulePendingSync();
     return {
       ok: true,
+      synced: false,
+      pending: readSyncQueue().length,
       snapshotId: key,
+      productId: productId,
       deleted: true,
-      removedLocal: removedLocal,
-      alreadyGone: !!(response && response.alreadyGone),
+      removedLocal: !!(snapshot || purge.removedSnapshots || purge.removedActive),
+      removedSnapshots: purge.removedSnapshots,
+      removedActive: purge.removedActive,
+      alreadyGone: !snapshot,
+      queued: true,
     };
   };
 
@@ -5960,24 +6145,13 @@
       return readRecycleBin();
     },
 
-    /* Restore a binned product into the live catalogue and immediately push
-       it to the live server, verifying persistence before reporting synced. */
+    /* Restore a binned product into the live catalogue immediately and let the
+       background queue push it to the live server without blocking the UI. */
     restoreFromBin: async function (id) {
       var key = String(id === null || id === undefined ? "" : id).trim();
       store.restore(key);
-      var syncResult = await reconcilePendingCatalogue();
       var product = findProductForSync(key);
-      if (syncResult && syncResult.ok) {
-        return { ok: true, synced: true, pending: 0, product: product, restoredId: key };
-      }
-      return {
-        ok: false,
-        synced: false,
-        pending: readSyncQueue().length,
-        product: product,
-        restoredId: key,
-        error: (syncResult && syncResult.error) || "Restored locally but live server sync failed; queued for retry.",
-      };
+      return { ok: true, synced: false, pending: readSyncQueue().length, product: product, restoredId: key, queued: true };
     },
 
     /* PERMANENT delete — the only destructive step in the workflow, and the
@@ -5997,9 +6171,9 @@
     purgeFromBin: async function (id) {
       var key = String(id === null || id === undefined ? "" : id).trim();
 
-      /* Capture the binned record BEFORE erasing it, so the backup vault,
-         the verified-vault purge and the live delete know exactly which id +
-         title to target. */
+      /* Capture the binned record BEFORE erasing it, so the purged vault,
+         verified-vault wipe and live purge know exactly which id + title to
+         target. */
       var binned = null;
       readRecycleBin().some(function (entry) {
         if (String(entry.id) === key) {
@@ -6015,40 +6189,17 @@
       if (!snapshotTarget) {
         throw new Error("That binned item has no product record to back up.");
       }
-      /* Backup-first + explicit destructive wipe: the immutable Storage Vault
-         keeps this snapshot forever; only the intended bin/verified/purge
-         state is removed below. */
-      var snapshot = recordLocalBackupSnapshot(snapshotTarget, "permanent-delete", {
-        source: "recycle-bin",
-      });
 
-      removeFromRecycleBin([key]);
-      purgeVerifiedRows_(
-        [key],
-        binned && binned.product ? [binned.product.title] : []
+      /* Full local wipe first (synchronous, instant UI). Queued mutations for
+         this product are dropped by the helper, then one background purge
+         entry removes it from server Product Backups, active Products rows
+         and tombstones with zero leftover ghosts. */
+      var purge = purgeLocalProductEverywhere(
+        key,
+        "",
+        snapshotTarget.title || (binned.product && binned.product.title) || "",
+        "recycle-bin"
       );
-
-      /* Permanently record the deleted id/title. The id keeps any stale
-         Sheets/IndexedDB/vault copy out forever; the title keeps an offline
-         Sheets delete failure from resurrecting the row as a "new" default,
-         and also blocks a stale bin mirror from re-materializing it. */
-      addToPurgeRegistry([
-        {
-          id: key,
-          title: binned && binned.product ? binned.product.title : "",
-          reason: "permanent-delete",
-          source: "recycle-bin",
-        },
-      ]);
-
-      /* Re-commit the (already tombstoned) store: re-derives the admin
-         registry without the purged row and rewrites the IndexedDB mirror
-         with a fresh timestamp, closing every local resurrection path. */
-      try {
-        var nextStore = readStore();
-        if (nextStore.removed.indexOf(key) === -1) nextStore.removed.push(key);
-        commit(nextStore);
-      } catch (error) {}
 
       /* Commit durability: flush the tombstoned state to IndexedDB right
          away, then scrub every local and mirror layer so the purged piece
@@ -6073,26 +6224,20 @@
         }
       } catch (durabilityError) {}
 
-      queuePendingSync(key, "remove", snapshot.snapshotId);
-      var syncResult = await reconcilePendingCatalogue();
-      if (syncResult && syncResult.ok) {
-        return {
-          ok: true,
-          synced: true,
-          pending: 0,
-          deletedId: key,
-          snapshotId: snapshot.snapshotId,
-          product: snapshotTarget,
-        };
-      }
+      queuePendingSync(key, "purge", "", {
+        productTitle: purge.productTitle || snapshotTarget.title || "",
+        source: "recycle-bin",
+      });
+      schedulePendingSync();
       return {
-        ok: false,
+        ok: true,
         synced: false,
         pending: readSyncQueue().length,
         deletedId: key,
-        snapshotId: snapshot.snapshotId,
+        snapshotId: "",
         product: snapshotTarget,
-        error: (syncResult && syncResult.error) || "Deleted locally but live server delete failed; queued for retry.",
+        removedSnapshots: purge.removedSnapshots,
+        queued: true,
       };
     },
 
@@ -7102,6 +7247,15 @@
   try {
     reconcileRecycleBin().catch(function () {});
   } catch (binReconcileError) {}
+
+  /* Boot reconciliation: if this tab holds an admin token and the queue still
+     has work from a previous edit/delete/restore/purge, drain it in the
+     background without blocking first paint. */
+  try {
+    if (readSyncQueue().length && readAdminToken()) {
+      schedulePendingSync();
+    }
+  } catch (syncBootError) {}
 })();
 
 /* =====================================================================
@@ -7468,13 +7622,13 @@
       node.dataset.state = "syncing";
     } else if (state === "error") {
       node.textContent =
-        "LIVE SYNC FAILED (" + pending + " PENDING) — SAVED IN STORAGE VAULT. RETRY BEFORE EXITING.";
-      node.dataset.state = "error";
+        "SAVED LOCALLY — SERVER SYNC RETRYING IN BACKGROUND (" + pending + " PENDING)";
+      node.dataset.state = "pending";
     } else if (state === "pending" || pending > 0) {
-      node.textContent = pending + " CHANGE(S) QUEUED FOR LIVE SYNC";
+      node.textContent = "SAVED — " + pending + " CHANGE(S) SYNCING IN BACKGROUND";
       node.dataset.state = "pending";
     } else if (state === "synced") {
-      node.textContent = "SYNCED & VERIFIED ON LIVE SERVER";
+      node.textContent = "SYNCED ON LIVE SERVER";
       node.dataset.state = "synced";
     } else {
       node.textContent = "";
@@ -7485,34 +7639,17 @@
     if (retryBtn) retryBtn.hidden = state !== "error" && pending === 0;
   };
 
-  var exitToDashboard = async function () {
+  var exitToDashboard = function () {
     if (editSyncExiting) return;
     editSyncExiting = true;
     var exitBtn = document.querySelector(".lurei-edit-bar__exit");
     if (exitBtn) {
       exitBtn.disabled = true;
-      exitBtn.textContent = "SAVING & SYNCING...";
+      exitBtn.textContent = "EXITING...";
     }
-    renderEditSyncStatus({ state: "syncing", pending: 0 });
-    var result = null;
-    try {
-      result = await store.syncNow();
-    } catch (error) {
-      result = { ok: false, pending: store.pendingSync().length, error: String((error && error.message) || error) };
-    }
-    if (!result || !result.ok || (result.pending && Number(result.pending) > 0)) {
-      var failureMessage =
-        (result && result.error) ||
-        "Live server sync could not be verified. Changes remain in Storage Vault and are queued for retry.";
-      editSyncExiting = false;
-      if (exitBtn) {
-        exitBtn.disabled = false;
-        exitBtn.textContent = "EXIT & SAVE";
-      }
-      renderEditSyncStatus({ state: "error", pending: (result && result.pending) || store.pendingSync().length });
-      announce("EXIT blocked: " + failureMessage + " Use RETRY SYNC, then exit again.");
-      return;
-    }
+    /* Never block EXIT on a network round-trip: every save/delete already
+       committed locally, and the dashboard/boot background queue drains any
+       pending live-sync entries automatically. */
     catalogue.exitEditMode();
     try {
       sessionStorage.removeItem("lurei_admin_edit_active");
@@ -7604,11 +7741,7 @@
       renderEditSyncStatus(status);
       if (status && status.state === "error" && status.updatedAt && status.updatedAt !== lastAnnouncedErrorAt) {
         lastAnnouncedErrorAt = status.updatedAt;
-        announce(
-          "Live sync failed: " +
-            (status.message || status.lastError || "Unknown error") +
-            " Change is saved in the backup vault and queued for retry."
-        );
+        announce("Saved locally. Live server sync is queued and retrying automatically in the background.");
       }
     });
     return bar;
@@ -7762,7 +7895,7 @@
         '<button class="lurei-btn" type="button" data-lurei-cancel>CANCEL</button>' +
       "</div>" +
       '<button class="lurei-btn lurei-btn--danger lurei-btn--block" type="button" data-lurei-delete>' +
-        "DELETE PRODUCT PERMANENTLY" +
+        "DELETE PRODUCT" +
       "</button>";
 
     var inlineBusy = false;
@@ -7865,8 +7998,8 @@
       var deleteButton = clickEvent.currentTarget;
       if (inlineBusy || (deleteButton && deleteButton.disabled)) return;
       if (!window.confirm(
-        'Move "' + product.title + '" to the Recycle Bin?\n\n' +
-        "It leaves the storefront immediately, but its full record stays in lurei_recycle_bin until you permanently delete it from the Admin Dashboard."
+        'Remove "' + product.title + '" from the storefront?\n\n' +
+        "It leaves the storefront immediately, a snapshot is saved in the Storage Vault, and its full record stays in the Recycle Bin until you permanently delete it from the Admin Dashboard."
       )) {
         return;
       }
@@ -7874,7 +8007,7 @@
       if (deleteButton) deleteButton.disabled = true;
       try {
         store.remove(product.id);
-        announce('"' + product.title + '" moved to the Recycle Bin — syncing removal to the live server.');
+        announce('"' + product.title + '" removed from the storefront — live server sync queued.');
       } catch (error) {
         inlineBusy = false;
         if (deleteButton) deleteButton.disabled = false;
