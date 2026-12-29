@@ -1350,6 +1350,15 @@
     },
     updateStock: (id, stock) => gasSyncRequest("updateStock", { id, stock }, true),
 
+    /* Publishes a complete image data URL to the public product-image Drive
+       folder and returns its stable HTTPS URL. Used only as a fallback when a
+       browser cannot compress an uploaded photo below the inline cell cap. */
+    hostImage: (image) =>
+      gasRequest("hostImage", { image }, true, {
+        timeoutMs: CONFIG.REQUEST_TIMEOUT_MS,
+        proxyFirst: true,
+      }),
+
     /* Explicit admin-only catalogue seed/sync helpers. With no argument the
        server uses its verified 50-row catalogue; supplied rows are validated
        server-side before any write. Never called automatically at boot. */
@@ -1549,6 +1558,11 @@
   var IMAGE_TARGET_MIN_BYTES = 18 * 1024;
   var IMAGE_TARGET_MAX_BYTES = 30 * 1024;
   var IMAGE_DATA_URL_SAFE_CHARS = 42100;
+  /* Hard ceiling accepted by the live backend (2M chars) with a safety
+     margin. When the browser's canvas encoder cannot get a photo under the
+     inline Sheets limit, the image is uploaded to Drive instead; a complete
+     data URL up to this ceiling can still be queued and hosted during sync. */
+  var IMAGE_DATA_URL_UPLOAD_MAX_CHARS = 2000000;
   var IMAGE_MIN_QUALITY = 0.45;
   var IMAGE_ULTRA_QUALITY = 0.35;
 
@@ -6390,6 +6404,7 @@
     imageTargetMinBytes: IMAGE_TARGET_MIN_BYTES,
     imageTargetMaxBytes: IMAGE_TARGET_MAX_BYTES,
     imageDataUrlSafeChars: IMAGE_DATA_URL_SAFE_CHARS,
+    imageDataUrlUploadMaxChars: IMAGE_DATA_URL_UPLOAD_MAX_CHARS,
     maxBytes: MAX_UPLOAD_BYTES,
     priceBucketFor: priceBucketFor,
     resolve: resolve,
@@ -7297,6 +7312,31 @@
   var lastFocus = null;
   var REMOTE_SRC = /^(https?:|data:|\/\/)/i;
 
+  /* Validation banners must be fully cleared (not just hidden) between
+     attempts so a failed upload can never leave stale error text behind on a
+     successful retry or when the modal is reused. */
+  var clearErrorBanner = function (host) {
+    var target = host && host.getAttribute && host.getAttribute("data-lurei-error") !== null
+      ? host
+      : host && typeof host.querySelector === "function"
+        ? host.querySelector("[data-lurei-error]")
+        : null;
+    if (!target) return;
+    target.textContent = "";
+    target.hidden = true;
+  };
+
+  var showErrorBanner = function (host, message) {
+    var target = host && host.getAttribute && host.getAttribute("data-lurei-error") !== null
+      ? host
+      : host && typeof host.querySelector === "function"
+        ? host.querySelector("[data-lurei-error]")
+        : null;
+    if (!target) return;
+    target.textContent = String(message || "");
+    target.hidden = !target.textContent;
+  };
+
   var IMAGE_GLYPH =
     '<svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" ' +
     'stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -7434,14 +7474,14 @@
     var urlField = wrap.querySelector("[data-lurei-angle-url]");
     var closeButton = wrap.querySelector("[data-lurei-angle-close]");
 
+    var clearErrorMessage = function () {
+      if (errorEl) clearErrorBanner(errorEl);
+    };
+
     var showErrorMessage = function (error) {
       var message = (error && error.message) || String(error);
-      if (errorEl) {
-        errorEl.textContent = message;
-        errorEl.hidden = false;
-      } else {
-        announce(message);
-      }
+      if (errorEl) showErrorBanner(errorEl, message);
+      else announce(message);
     };
 
     var renderThumbs = function () {
@@ -7520,17 +7560,19 @@
       fileInput.value = "";
       if (!files.length) return;
 
-      if (errorEl) errorEl.hidden = true;
+      clearErrorMessage();
       addFilesButton.disabled = true;
       addFilesButton.textContent = "COMPRESSING...";
 
-      Promise.all(files.map(function (file) {
-        return readImageAsDataURL(file);
-      })).then(function (dataURLs) {
-        if (!appendGalleryImages(product, dataURLs)) {
-          addFilesButton.disabled = false;
-          addFilesButton.textContent = "+ ADD ANGLE / EXTRA PHOTO";
+      readImageBatch(files).then(function (batch) {
+        addFilesButton.disabled = false;
+        addFilesButton.textContent = "+ ADD ANGLE / EXTRA PHOTO";
+        if (batch.values.length) {
+          clearErrorMessage();
+          appendGalleryImages(product, batch.values);
+          return;
         }
+        if (batch.error) showErrorMessage(batch.error);
       }).catch(function (error) {
         showErrorMessage(error);
         addFilesButton.disabled = false;
@@ -7539,12 +7581,12 @@
     });
 
     addFilesButton.addEventListener("click", function () {
-      if (errorEl) errorEl.hidden = true;
+      clearErrorMessage();
       fileInput.click();
     });
 
     addUrlButton.addEventListener("click", function () {
-      if (errorEl) errorEl.hidden = true;
+      clearErrorMessage();
       var src = String(urlField.value || "").trim();
       if (!src) {
         showErrorMessage(new Error("Paste a full image URL (https://...) first."));
@@ -8127,7 +8169,7 @@
     modalTargetId = editing ? editing.id : null;
     modal.hidden = false;
     document.body.classList.add("lurei-modal-open");
-    modal.querySelector("[data-lurei-error]").hidden = true;
+    clearErrorBanner(modal);
     pendingImages = [];
     refreshCategoryDatalist();
 
@@ -8178,6 +8220,7 @@
     if (submitBtn) submitBtn.disabled = false;
     var form = modal.querySelector("form");
     if (form) form.reset();
+    clearErrorBanner(modal);
     pendingImages = [];
     modalTargetId = null;
     renderPreview();
@@ -8273,19 +8316,22 @@
   };
 
   var encodeCanvasAt = function (image, edge, quality) {
-    var sourceWidth = image.naturalWidth || image.width;
-    var sourceHeight = image.naturalHeight || image.height;
+    var sourceWidth = Number(image.naturalWidth || image.width) || 0;
+    var sourceHeight = Number(image.naturalHeight || image.height) || 0;
+    if (!sourceWidth || !sourceHeight) return null;
     var scale = Math.min(1, edge / Math.max(sourceWidth, sourceHeight));
     var width = Math.max(1, Math.round(sourceWidth * scale));
     var height = Math.max(1, Math.round(sourceHeight * scale));
-    var canvas = document.createElement("canvas");
-
-    canvas.width = width;
-    canvas.height = height;
+    var canvas = null;
 
     try {
+      canvas = document.createElement("canvas");
+      if (!canvas) return null;
+      canvas.width = width;
+      canvas.height = height;
+
       var ctx = canvas.getContext("2d");
-      if (!ctx) throw new Error("Canvas is unavailable.");
+      if (!ctx) return null;
 
       ctx.imageSmoothingEnabled = true;
       try {
@@ -8296,43 +8342,73 @@
       ctx.fillRect(0, 0, width, height);
       ctx.drawImage(image, 0, 0, width, height);
 
-      var mime = canEncodeWebP() ? "image/webp" : "image/jpeg";
-      var dataUrl = canvas.toDataURL(mime, quality);
+      var mimes = canEncodeWebP()
+        ? ["image/webp", "image/jpeg"]
+        : ["image/jpeg", "image/png"];
+      var best = null;
 
-      return {
-        dataUrl: dataUrl,
-        bytes: dataUrlBytes(dataUrl),
-        width: width,
-        height: height,
-      };
+      for (var m = 0; m < mimes.length; m++) {
+        var mime = mimes[m];
+        var dataUrl = "";
+        try {
+          dataUrl = canvas.toDataURL(mime, quality);
+        } catch (mimeError) {
+          dataUrl = "";
+        }
+        if (
+          typeof dataUrl !== "string" ||
+          dataUrl.indexOf("data:" + mime) !== 0
+        ) {
+          continue;
+        }
+        var comma = dataUrl.indexOf(",");
+        if (comma < 0 || comma >= dataUrl.length - 8) continue;
+        var attempt = {
+          dataUrl: dataUrl,
+          bytes: dataUrlBytes(dataUrl),
+          width: width,
+          height: height,
+        };
+        if (!attempt.bytes) continue;
+        /* WebP is the preferred HD format; JPEG/PNG are only fallbacks when
+           the browser refuses or cannot encode WebP on canvas. */
+        if (mime === "image/webp") return attempt;
+        if (!best || attempt.bytes < best.bytes) best = attempt;
+      }
+
+      return best;
+    } catch (encodeError) {
+      return null;
     } finally {
-      try {
-        canvas.width = 0;
-        canvas.height = 0;
-      } catch (releaseError) {}
+      if (canvas) {
+        try {
+          canvas.width = 0;
+          canvas.height = 0;
+        } catch (releaseError) {}
+      }
     }
   };
 
-  /* Starts at the requested 1200px / 0.80 HD WebP setting. Quality is eased
-     down to 0.45 before the bounding box shrinks; further edge/quality steps
-     (including an ultra-light safety pass) guarantee the returned data URL
-     always fits IMAGE_DATA_URL_SAFE_CHARS so it can never be truncated by a
-     Google Sheets cell or rejected by the live backend. If no attempt can fit
-     the cap, returns null and the caller surfaces an explicit error instead of
-     silently dropping or truncating the photo. */
+  /* Progressive compressor: starts at 1200px / 0.80 HD WebP, eases quality
+     down to 0.45, then shrinks the bounding box step by step and finally
+     runs dense ultra-light passes down to tiny thumbnails. The first valid
+     result under IMAGE_DATA_URL_SAFE_CHARS wins; if none fits (for example a
+     canvas blocked by an SVG/tainted source or memory pressure), the best
+     still-valid result under the backend's upload ceiling is returned so it
+     can be hosted in Drive instead of blocking the publish. */
   var compressImageToTarget = function (image) {
-    var maxEdge = Number(catalogue.maxImageEdge) || MAX_IMAGE_EDGE;
+    var maxEdge = Math.max(64, Number(catalogue.maxImageEdge) || MAX_IMAGE_EDGE);
     var targetBytes = Number(catalogue.imageTargetMaxBytes) || IMAGE_TARGET_MAX_BYTES;
     var startQuality = Number(catalogue.imageQuality) || IMAGE_QUALITY;
     var minQuality = Number(catalogue.imageMinQuality) || IMAGE_MIN_QUALITY;
-    var ultraEdge = Number(catalogue.ultraLightImageEdge) || ULTRA_LIGHT_IMAGE_EDGE;
+    var ultraEdge = Math.max(32, Number(catalogue.ultraLightImageEdge) || ULTRA_LIGHT_IMAGE_EDGE);
     var ultraQuality = Number(catalogue.imageUltraQuality) || IMAGE_ULTRA_QUALITY;
     var safeChars = IMAGE_DATA_URL_SAFE_CHARS;
-    var edge = maxEdge;
-    var quality = startQuality;
-    var attempts = 0;
+    var uploadMaxChars = Number(catalogue.imageDataUrlUploadMaxChars) || IMAGE_DATA_URL_UPLOAD_MAX_CHARS;
     var bestSafe = null;
-    var bestOverall = null;
+    var bestFallback = null;
+    var failures = 0;
+    var abortEncoding = false;
 
     var isUsableAttempt = function (attempt) {
       return !!(
@@ -8342,66 +8418,75 @@
         attempt.bytes > 0
       );
     };
-    var fits = function (attempt) {
-      return isUsableAttempt(attempt) && attempt.dataUrl.length <= safeChars;
-    };
-    var consider = function (attempt) {
-      if (!isUsableAttempt(attempt)) return;
-      if (!bestOverall || attempt.bytes < bestOverall.bytes) bestOverall = attempt;
-      if (fits(attempt) && !bestSafe) bestSafe = attempt;
-    };
 
-    while (attempts < 24) {
-      attempts++;
+    var tryEncode = function (edge, quality) {
+      if (abortEncoding) return false;
       var attempt = null;
       try {
         attempt = encodeCanvasAt(image, edge, quality);
       } catch (encodeError) {
         attempt = null;
       }
-      consider(attempt);
-      if (fits(attempt) && attempt.bytes <= targetBytes) return attempt.dataUrl;
+      if (!isUsableAttempt(attempt)) {
+        failures += 1;
+        if (failures >= 8) abortEncoding = true;
+        return false;
+      }
+      failures = 0;
+      if (attempt.dataUrl.length <= safeChars) {
+        if (!bestSafe || attempt.bytes < bestSafe.bytes) bestSafe = attempt;
+        return true;
+      }
+      if (
+        attempt.dataUrl.length <= uploadMaxChars &&
+        (!bestFallback || attempt.bytes < bestFallback.bytes)
+      ) {
+        bestFallback = attempt;
+      }
+      return false;
+    };
 
-      if (quality > minQuality + 0.001) {
-        quality = Math.max(minQuality, Math.round((quality - 0.05) * 100) / 100);
-      } else if (edge > ultraEdge) {
-        edge = Math.max(ultraEdge, Math.round(edge * 0.82));
-        quality = startQuality;
-      } else if (edge > 240) {
-        edge = Math.max(240, Math.round(edge * 0.8));
-        quality = Math.max(0.4, minQuality);
-      } else {
-        break;
+    var qualities = [];
+    for (var q = startQuality; q >= minQuality - 0.001; q -= 0.05) {
+      qualities.push(Math.max(minQuality, Math.round(q * 100) / 100));
+    }
+    if (qualities.indexOf(minQuality) === -1) qualities.push(minQuality);
+
+    var primaryEdges = [];
+    var edgeCursor = maxEdge;
+    while (edgeCursor > ultraEdge) {
+      primaryEdges.push(edgeCursor);
+      var nextEdge = Math.max(ultraEdge, Math.round(edgeCursor * 0.82));
+      if (nextEdge >= edgeCursor) break;
+      edgeCursor = nextEdge;
+    }
+    primaryEdges.push(ultraEdge);
+
+    for (var e = 0; e < primaryEdges.length && !abortEncoding; e++) {
+      for (var qIndex = 0; qIndex < qualities.length && !abortEncoding; qIndex++) {
+        if (tryEncode(primaryEdges[e], qualities[qIndex])) {
+          if (bestSafe.bytes <= targetBytes) return bestSafe.dataUrl;
+        }
       }
     }
 
     if (bestSafe) return bestSafe.dataUrl;
 
-    /* Emergency ultra-light passes for unusually dense or unexpectedly large
-       source photos. Every attempt is still checked against the safe cap. */
-    var fallbackEdges = [
-      Math.min(edge, ultraEdge),
-      480,
-      360,
-      280,
-      220,
-      160,
-      120,
-    ];
-    var fallbackQualities = [ultraQuality, 0.3, 0.25, 0.2, 0.15, 0.1];
-    for (var e = 0; e < fallbackEdges.length; e++) {
-      var fallbackEdge = fallbackEdges[e];
-      if (!fallbackEdge || fallbackEdge < 1) continue;
-      for (var q = 0; q < fallbackQualities.length; q++) {
-        try {
-          var ultra = encodeCanvasAt(image, fallbackEdge, fallbackQualities[q]);
-          consider(ultra);
-          if (fits(ultra)) return ultra.dataUrl;
-        } catch (fallbackEncodeError) {}
+    /* Dense emergency grid: tiny dimensions with very low quality almost
+       always fit unless the browser cannot encode a canvas at all. */
+    var emergencyEdges = [640, 520, 420, 340, 280, 220, 180, 145, 115, 90, 70, 54, 40, 30, 22, 16, 10, 6];
+    var emergencyQualities = [ultraQuality, 0.3, 0.25, 0.2, 0.15, 0.11, 0.08, 0.05, 0.03, 0.01];
+    for (var ee = 0; ee < emergencyEdges.length && !abortEncoding; ee++) {
+      for (var eq = 0; eq < emergencyQualities.length && !abortEncoding; eq++) {
+        if (tryEncode(emergencyEdges[ee], emergencyQualities[eq])) {
+          return bestSafe.dataUrl;
+        }
       }
     }
 
-    return bestSafe ? bestSafe.dataUrl : null;
+    if (bestSafe) return bestSafe.dataUrl;
+    if (bestFallback) return bestFallback.dataUrl;
+    return null;
   };
 
   var loadImageFile = function (file) {
@@ -8464,79 +8549,179 @@
     });
   };
 
+  var readFileAsDataUrl = function (file) {
+    return new Promise(function (resolve, reject) {
+      try {
+        var reader = new FileReader();
+        reader.onload = function () {
+          resolve(String(reader.result || ""));
+        };
+        reader.onerror = function () {
+          reject(new Error("That image could not be read. Try a different file."));
+        };
+        reader.readAsDataURL(file);
+      } catch (error) {
+        reject(new Error("That image could not be read. Try a different file."));
+      }
+    });
+  };
+
+  /* Uploads a valid oversized data URL to the public Drive folder through the
+     backend. Returns "" when admin auth is unavailable or hosting fails, so
+     the caller can keep the complete data URL for background sync to host. */
+  var hostFallbackImage = function (dataUrl) {
+    return new Promise(function (resolve) {
+      var backend = window.LureiBackend;
+      if (
+        !backend ||
+        typeof backend.isConfigured !== "function" ||
+        !backend.isConfigured() ||
+        typeof backend.hostImage !== "function" ||
+        typeof backend.getToken !== "function" ||
+        !backend.getToken()
+      ) {
+        resolve("");
+        return;
+      }
+      try {
+        Promise.resolve(backend.hostImage(dataUrl)).then(
+          function (result) {
+            var hosted =
+              result && typeof result === "object"
+                ? String(result.url || result.image || result.hostedUrl || "").trim()
+                : "";
+            resolve(/^https:\/\//i.test(hosted) ? hosted : "");
+          },
+          function () {
+            resolve("");
+          }
+        );
+      } catch (error) {
+        resolve("");
+      }
+    });
+  };
+
+  var isUploadShape = function (value, maxChars) {
+    return !!(
+      typeof value === "string" &&
+      value.indexOf("data:image/") === 0 &&
+      value.length <= maxChars &&
+      value.indexOf(",") > 0
+    );
+  };
+
+  var isValidUploadValue = function (value, maxChars) {
+    if (!isUploadShape(value, maxChars)) return false;
+    if (catalogue && typeof catalogue.isValidImageDataUrl === "function") {
+      try {
+        return catalogue.isValidImageDataUrl(value);
+      } catch (error) {
+        return false;
+      }
+    }
+    return true;
+  };
+
   var readImageAsDataURL = function (file) {
     if (!file || !/^image\//.test(file.type)) {
       return Promise.reject(new Error("Please choose an image file (JPG, PNG or WebP)."));
     }
+    var maxChars =
+      Number(catalogue.imageDataUrlUploadMaxChars) || IMAGE_DATA_URL_UPLOAD_MAX_CHARS;
 
-    return loadImageFile(file).then(function (image) {
-      try {
-        var dataUrl = compressImageToTarget(image);
-        if (
-          dataUrl &&
-          dataUrl.indexOf("data:image/") === 0 &&
-          dataUrl.length <= IMAGE_DATA_URL_SAFE_CHARS
-        ) {
-          return dataUrl;
+    var rawFallback = function () {
+      return readFileAsDataUrl(file).then(function (rawDataUrl) {
+        if (!isValidUploadValue(rawDataUrl, maxChars)) {
+          throw new Error(
+            "That image could not be prepared for upload. Try a smaller JPG, PNG or WebP photo."
+          );
         }
-      } catch (error) {}
+        if (rawDataUrl.length <= IMAGE_DATA_URL_SAFE_CHARS) return rawDataUrl;
+        return hostFallbackImage(rawDataUrl).then(function (hosted) {
+          return hosted || rawDataUrl;
+        });
+      });
+    };
 
-      /* Last-resort path when memory pressure prevents the normal canvas
-         pipeline from completing. It still obeys the safe cap strictly — an
-         oversized data URL is never returned to be truncated later. */
-      try {
-        var fallback = encodeCanvasAt(
-          image,
-          Math.min(Number(catalogue.ultraLightImageEdge) || ULTRA_LIGHT_IMAGE_EDGE, 360),
-          Math.min(Number(catalogue.imageUltraQuality) || IMAGE_ULTRA_QUALITY, 0.25)
+    return loadImageFile(file).then(
+      function (image) {
+        var compressed = null;
+        try {
+          compressed = compressImageToTarget(image);
+        } catch (compressError) {
+          compressed = null;
+        }
+        if (isUploadShape(compressed, maxChars)) {
+          if (compressed.length <= IMAGE_DATA_URL_SAFE_CHARS) return compressed;
+          /* Over the inline Sheets cell cap: try an immediate Drive upload;
+             if that is unavailable, return the complete data URL and let the
+             backend host it during live sync instead of blocking publish. */
+          return hostFallbackImage(compressed).then(function (hosted) {
+            return hosted || compressed;
+          });
+        }
+        return rawFallback();
+      },
+      function (loadError) {
+        return rawFallback().catch(function () {
+          throw loadError;
+        });
+      }
+    );
+  };
+
+  var readImageBatch = function (files) {
+    return Promise.all(
+      files.map(function (file) {
+        return readImageAsDataURL(file).then(
+          function (value) {
+            return { ok: true, value: value };
+          },
+          function (error) {
+            return { ok: false, error: error };
+          }
         );
-        if (
-          fallback &&
-          fallback.dataUrl &&
-          fallback.dataUrl.indexOf("data:image/") === 0 &&
-          fallback.dataUrl.length <= IMAGE_DATA_URL_SAFE_CHARS
-        ) {
-          return fallback.dataUrl;
-        }
-      } catch (fallbackError) {}
-      throw new Error(
-        "That image could not be compressed within the safe storefront size limit. Try a smaller or simpler photo."
-      );
+      })
+    ).then(function (results) {
+      var values = [];
+      var firstError = null;
+      results.forEach(function (result) {
+        if (result.ok && result.value) values.push(result.value);
+        else if (!firstError) firstError = result.error || new Error("That image could not be read.");
+      });
+      return { values: values, error: firstError };
     });
   };
 
   /* Reads one or many chosen/dropped files and appends each usable photo to
-     the staged gallery. Non-image entries are ignored rather than aborting the
-     whole batch, so a mixed drop still lands its photos. */
+     the staged gallery. Non-image entries are ignored and a partial batch
+     failure still lands every valid photo, preserving already staged images. */
   var handleFiles = function (fileList, previewHost, errorHost) {
+    clearErrorBanner(errorHost);
     var files = Array.prototype.slice.call(fileList || []).filter(function (file) {
       return file && /^image\//.test(file.type);
     });
 
     if (!files.length) {
       var error = new Error("Please choose an image file (JPG, PNG or WebP).");
-      if (errorHost) {
-        errorHost.textContent = error.message;
-        errorHost.hidden = false;
-      }
+      showErrorBanner(errorHost, error.message);
       return Promise.reject(error);
     }
 
-    return Promise.all(files.map(function (file) {
-      return readImageAsDataURL(file);
-    })).then(function (dataURLs) {
-      dataURLs.forEach(function (dataURL) {
+    return readImageBatch(files).then(function (batch) {
+      if (!batch.values.length) {
+        var failure = batch.error || new Error("That image could not be read. Try a different file.");
+        showErrorBanner(errorHost, failure.message || String(failure));
+        throw failure;
+      }
+      batch.values.forEach(function (dataURL) {
         if (dataURL && pendingImages.indexOf(dataURL) === -1) pendingImages.push(dataURL);
       });
+      clearErrorBanner(errorHost);
       renderPreview();
       if (previewHost) previewHost.classList.add("is-ready");
-      return dataURLs;
-    }).catch(function (error) {
-      if (errorHost) {
-        errorHost.textContent = error.message;
-        errorHost.hidden = false;
-      }
-      throw error;
+      return batch.values;
     });
   };
 
@@ -8694,7 +8879,7 @@ var onGridClick = function (event) {
     if (modalSubmitting) return;
 
     var errorHost = modal.querySelector("[data-lurei-error]");
-    errorHost.hidden = true;
+    clearErrorBanner(errorHost);
 
     var title = modal.querySelector("[data-lurei-name]").value.trim();
     var price = Number(modal.querySelector("[data-lurei-price]").value);
@@ -8709,8 +8894,7 @@ var onGridClick = function (event) {
     var stockRaw = modal.querySelector("[data-lurei-stock]").value.trim();
 
     if (!type) {
-      errorHost.textContent = "Please choose or type a category (e.g. Dresses).";
-      errorHost.hidden = false;
+      showErrorBanner(errorHost, "Please choose or type a category (e.g. Dresses).");
       return;
     }
 
@@ -8756,8 +8940,7 @@ var onGridClick = function (event) {
       modalSubmitting = false;
       if (submitBtn) submitBtn.disabled = false;
       if (editingTarget) modalTargetId = editingTarget.id;
-      errorHost.textContent = error.message;
-      errorHost.hidden = false;
+      showErrorBanner(errorHost, error.message);
     }
   };
 
@@ -8779,7 +8962,7 @@ var onGridClick = function (event) {
 
     var accept = function (chosen) {
       if (!chosen || !chosen.length) return;
-      errorHost.hidden = true;
+      clearErrorBanner(errorHost);
       handleFiles(chosen, drop, errorHost).catch(function () {
         /* already surfaced in the modal */
       });
@@ -8795,6 +8978,7 @@ var onGridClick = function (event) {
     var addMore = modal.querySelector("[data-lurei-add-more]");
     if (addMore) {
       addMore.addEventListener("click", function () {
+        clearErrorBanner(errorHost);
         file.click();
       });
     }
@@ -8805,15 +8989,16 @@ var onGridClick = function (event) {
     var urlAdd = modal.querySelector("[data-lurei-url-add]");
     if (urlAdd && urlField) {
       urlAdd.addEventListener("click", function () {
+        clearErrorBanner(errorHost);
         var src = String(urlField.value || "").trim();
         if (!src || !REMOTE_SRC.test(src)) {
-          errorHost.textContent = "That does not look like an image URL. It should start with https://.";
-          errorHost.hidden = false;
+          showErrorBanner(errorHost, "That does not look like an image URL. It should start with https://.");
           urlField.focus();
           return;
         }
         urlField.value = "";
         if (pendingImages.indexOf(src) === -1) pendingImages.push(src);
+        clearErrorBanner(errorHost);
         renderPreview();
       });
       urlField.addEventListener("keydown", function (eventThumb) {

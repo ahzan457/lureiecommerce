@@ -44,6 +44,7 @@ const ALLOWED_ACTIONS = new Set([
   "health",
   "addProduct",
   "updateProduct",
+  "hostImage",
   "updateStock",
   "deleteProduct",
   "updateOrderStatus",

@@ -193,7 +193,7 @@ var TOMBSTONE_TYPE_ = {
   PRODUCT: "product",
 };
 var DATA_REVISION_PROPERTY_ = "LUREI_DATA_REVISION";
-var CODE_VERSION_ = "lurei-backend-2026-12-29-v8";
+var CODE_VERSION_ = "lurei-backend-2026-12-30-v9";
 
 /* Product image pipeline limits. Small data URLs stay inline; longer complete
    images are hosted in public Drive so Sheets never receives a truncated cell.
@@ -227,6 +227,7 @@ var ADMIN_ACTIONS_ = {
   addProduct: true,
   deleteProduct: true,
   updateProduct: true,
+  hostImage: true,
   seedProducts: true,
   syncProducts: true,
   updateStock: true,
@@ -249,6 +250,7 @@ var ADMIN_MUTATION_ACTIONS_ = {
   addProduct: true,
   deleteProduct: true,
   updateProduct: true,
+  hostImage: true,
   seedProducts: true,
   syncProducts: true,
   updateStock: true,
@@ -722,6 +724,24 @@ function performAdminAction_(action, payload) {
         { ok: true, product: updatedProduct, revision: dataRevision_() },
         updateBackup
       );
+    }
+    case "hostImage": {
+      var hostImageRaw =
+        typeof payload.image === "string"
+          ? payload.image
+          : typeof payload.dataUrl === "string"
+            ? payload.dataUrl
+            : typeof payload.imageDataUrl === "string"
+              ? payload.imageDataUrl
+              : "";
+      var hostImageText = hostImageRaw.trim();
+      if (!/^data:image\//i.test(hostImageText)) {
+        throw new Error("hostImage requires a complete image data URL.");
+      }
+      var hostImageParsed = parseDataImageUrl_(hostImageText);
+      if (!hostImageParsed) throw new Error("Invalid or truncated product image data URL.");
+      var hostedImageUrl = hostImageInDrive_(hostImageParsed);
+      return { ok: true, image: hostedImageUrl, url: hostedImageUrl, hosted: true };
     }
     case "seedProducts":
       return seedOrSyncProducts_(payload, "seed");
