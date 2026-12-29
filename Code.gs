@@ -16,15 +16,25 @@
  *     ADMIN_PASSWORD     — operator password for the signIn action.
  *     ADMIN_SESSION_TTL_SECONDS — optional token lifetime (default 7200,
  *                          clamped to 300..86400).
- *     SPREADSHEET_ID     — optional; when the script is not bound to the
- *                          spreadsheet (or should target a specific one),
- *                          set this to the workbook ID. Otherwise the active
- *                          bound spreadsheet is used.
+ *     SPREADSHEET_ID     — optional; resolved safely on every run. When
+ *                          present and accessible it is used; otherwise the
+ *                          active bound spreadsheet is used (and
+ *                          SPREADSHEET_ID is updated to its ID); otherwise a
+ *                          new Drive spreadsheet named
+ *                          "Lurei Backend Database" is created and its ID is
+ *                          saved here automatically. The Drive OAuth scope in
+ *                          appsscript.json is required for that auto-create.
  *   Fail-closed: until the key and credentials are configured, every admin
  *   endpoint and signIn refuses. Public by design: action=products and
  *   insertOrder only (accepted by both doGet and doPost).
  *
  * SCHEMA
+ *   On first access the spreadsheet is initialized under the script lock:
+ *   missing canonical tabs (Orders, Products, Archived Orders, Product
+ *   Backups, Deleted Records) are created and missing canonical headers are
+ *   appended non-destructively. No rows are ever seeded automatically; the
+ *   database starts with headers only (0 rows) until real writes arrive.
+ *   A blank default "Sheet1" on a fresh workbook is renamed to "Orders".
  *   The Orders sheet uses its literal Title Case headers
  *   ("Order ID", "Customer Name", "Email", "Phone", "Items Purchased",
  *   "Total Amount", "Delivery Address", "Status", "Date"). Every lookup and
@@ -164,6 +174,11 @@ var PRODUCT_BACKUP_SCHEMA_VERSION_ = "1";
    Columns: Type (order | archivedOrder | product), Record ID, Deleted At,
    Revision, Row ID (sheet row that was removed, when any), Reason. */
 var DELETED_RECORDS_SHEET_NAME_ = "Deleted Records";
+var ARCHIVED_ORDERS_SHEET_NAME_ = "Archived Orders";
+var PRODUCT_BACKUPS_SHEET_NAME_ = "Product Backups";
+var PRODUCT_BACKUPS_SHEET_ALIAS_ = "Product Backups (Vault)";
+var SPREADSHEET_ID_PROPERTY_ = "SPREADSHEET_ID";
+var DATABASE_SPREADSHEET_TITLE_ = "Lurei Backend Database";
 var DELETED_RECORDS_HEADERS = [
   "Type",
   "Record ID",
@@ -178,6 +193,12 @@ var TOMBSTONE_TYPE_ = {
   PRODUCT: "product",
 };
 var DATA_REVISION_PROPERTY_ = "LUREI_DATA_REVISION";
+
+/* Per-execution caches. Apps Script isolates each web request, so these only
+   avoid reopening/revalidating the same workbook repeatedly within one call. */
+var cachedSpreadsheet_ = null;
+var ensuredStructureSpreadsheetId_ = "";
+var ensuringDatabaseStructure_ = false;
 
 /* Explicit action allowlists. Unknown actions are refused before any sheet
    access; admin actions additionally require a valid server token. */
@@ -844,14 +865,7 @@ function deletedRecordsSheet_() {
 
 function ensureDeletedRecordsHeaders_(sheet) {
   if (!sheet) return;
-  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 1) {
-    var first = String(sheet.getRange(1, 1).getValue());
-    if (first !== "") return;
-  }
-  sheet
-    .getRange(1, 1, 1, DELETED_RECORDS_HEADERS.length)
-    .setValues([DELETED_RECORDS_HEADERS]);
-  sheet.getRange(1, 1, 1, DELETED_RECORDS_HEADERS.length).setFontWeight("bold");
+  ensureCanonicalHeaders_(sheet, DELETED_RECORDS_HEADERS);
 }
 
 function ensureDeletedRecordsSheet_() {
@@ -1098,29 +1112,335 @@ function withIdempotentMutation_(action, payload, fn) {
   });
 }
 
-function ss_() {
-  var configuredId = String(prop_("SPREADSHEET_ID", "") || "").trim();
-  if (configuredId) {
-    try {
-      return SpreadsheetApp.openById(configuredId);
-    } catch (err) {
-      throw new Error(
-        "Could not open the spreadsheet configured in Script Property SPREADSHEET_ID (" +
-          configuredId + "): " + String((err && err.message) || err)
-      );
+function isBlankInitSheet_(sheet) {
+  if (!sheet) return false;
+  try {
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+    if (lastRow === 0 || lastCol === 0) return true;
+    if (lastRow <= 1 && lastCol <= 1) {
+      var value = sheet.getRange(1, 1).getValue();
+      return value === "" || value === null || value === undefined || String(value).trim() === "";
+    }
+    return false;
+  } catch (err) {
+    return false;
+  }
+}
+
+/* Non-destructive schema migration for one tab. A tab with no header text at
+   all gets the full canonical header row (bold). An existing tab keeps its
+   legacy header order/columns; only missing canonical headers are appended
+   at the next free column by normalized key (case/punctuation-insensitive). */
+function ensureCanonicalHeaders_(sheet, canonicalHeaders) {
+  if (!sheet || !canonicalHeaders || !canonicalHeaders.length) return false;
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  var head = lastRow >= 1 && lastCol >= 1 ? headers_(sheet) : [];
+  var hasAnyHeader = false;
+  for (var i = 0; i < head.length; i++) {
+    var existing = head[i];
+    if (existing !== null && existing !== undefined && String(existing).trim() !== "") {
+      hasAnyHeader = true;
+      break;
     }
   }
-  var active = SpreadsheetApp.getActiveSpreadsheet();
-  if (!active) {
-    throw new Error(
-      "No active spreadsheet. Bind this script to the Products workbook or set the SPREADSHEET_ID Script Property."
+  if (!hasAnyHeader) {
+    sheet
+      .getRange(1, 1, 1, canonicalHeaders.length)
+      .setValues([canonicalHeaders.slice()])
+      .setFontWeight("bold");
+    SpreadsheetApp.flush();
+    return true;
+  }
+  var present = {};
+  for (var h = 0; h < head.length; h++) {
+    var key = normalizeKey_(head[h]);
+    if (key) present[key] = true;
+  }
+  var nextCol = Math.max(lastCol, 1) + 1;
+  var missing = [];
+  for (var c = 0; c < canonicalHeaders.length; c++) {
+    var canonical = canonicalHeaders[c];
+    var canonicalKey = normalizeKey_(canonical);
+    if (!canonicalKey || present[canonicalKey]) continue;
+    present[canonicalKey] = true;
+    missing.push(canonical);
+  }
+  if (!missing.length) return false;
+  sheet.getRange(1, nextCol, 1, missing.length).setValues([missing]).setFontWeight("bold");
+  SpreadsheetApp.flush();
+  return true;
+}
+
+function findSheetByName_(spreadsheet, name) {
+  if (!spreadsheet) return null;
+  var sheets = spreadsheet.getSheets();
+  for (var i = 0; i < sheets.length; i++) {
+    if (String(sheets[i].getName()) === name) return sheets[i];
+  }
+  return null;
+}
+
+function findBackupsSheet_(spreadsheet) {
+  if (!spreadsheet) return null;
+  var sheets = spreadsheet.getSheets();
+  var target = PRODUCT_BACKUPS_SHEET_NAME_;
+  var alias = PRODUCT_BACKUPS_SHEET_ALIAS_;
+  var i;
+  for (i = 0; i < sheets.length; i++) {
+    if (String(sheets[i].getName()) === target) return sheets[i];
+  }
+  for (i = 0; i < sheets.length; i++) {
+    if (String(sheets[i].getName()) === alias) return sheets[i];
+  }
+  var targetNorm = normalizeKey_(target);
+  var aliasNorm = normalizeKey_(alias);
+  for (i = 0; i < sheets.length; i++) {
+    var norm = normalizeKey_(sheets[i].getName());
+    if (norm === targetNorm || norm === aliasNorm) return sheets[i];
+  }
+  return null;
+}
+
+/* Creates a tab positioned directly after `afterName` when that tab exists.
+   Never calls ss_(), so initialization cannot recurse into itself. */
+function insertSheetAfter_(spreadsheet, name, afterName) {
+  var insertAt = -1;
+  if (afterName) {
+    var sheets = spreadsheet.getSheets();
+    for (var i = 0; i < sheets.length; i++) {
+      if (sheets[i].getName() === afterName) {
+        insertAt = i + 1;
+        break;
+      }
+    }
+    if (insertAt > -1) {
+      try {
+        if (insertAt <= sheets.length) return spreadsheet.insertSheet(name, insertAt);
+      } catch (errInsertAt) {}
+    }
+  }
+  return spreadsheet.insertSheet(name);
+}
+
+/* Creates/migrates every canonical tab directly on the supplied spreadsheet
+   instance. Runs under withLock_ from ensureDatabaseStructure_. Never seeds
+   data rows and never calls ss_(). */
+function ensureDatabaseTabs_(spreadsheet) {
+  var sheets = spreadsheet.getSheets();
+  var defaultSheet = null;
+  var ordersSheet = null;
+  var i;
+  for (i = 0; i < sheets.length; i++) {
+    var sheetName = String(sheets[i].getName());
+    if (sheetName === "Orders") ordersSheet = sheets[i];
+    if (sheetName === "Sheet1" && !defaultSheet) defaultSheet = sheets[i];
+  }
+
+  /* Fresh workbook: reuse the blank default tab as "Orders" instead of
+     creating Orders and deleting Sheet1. */
+  if (!ordersSheet && defaultSheet && sheets.length === 1 && isBlankInitSheet_(defaultSheet)) {
+    try {
+      defaultSheet.setName("Orders");
+      ordersSheet = defaultSheet;
+    } catch (errRename) {
+      ordersSheet = null;
+    }
+  }
+  if (!ordersSheet) ordersSheet = insertSheetAfter_(spreadsheet, "Orders", "");
+  ensureCanonicalHeaders_(ordersSheet, ORDER_HEADERS);
+
+  /* Detect an existing legacy catalogue alias/header-signature before creating
+     a new empty "Products" tab, so a renamed catalogue is never shadowed. */
+  var productsInfo = productsSheetInfo_(spreadsheet);
+  var productsSheet = productsInfo.sheet;
+  if (!productsSheet) {
+    productsSheet = insertSheetAfter_(spreadsheet, "Products", "Orders");
+  }
+  ensureCanonicalHeaders_(productsSheet, PRODUCT_HEADERS);
+
+  var archivedSheet = findSheetByName_(spreadsheet, ARCHIVED_ORDERS_SHEET_NAME_);
+  if (!archivedSheet) {
+    archivedSheet = insertSheetAfter_(
+      spreadsheet,
+      ARCHIVED_ORDERS_SHEET_NAME_,
+      "Orders"
     );
   }
-  return active;
+  ensureCanonicalHeaders_(archivedSheet, ARCHIVED_ORDER_HEADERS);
+
+  var backupsSheet = findBackupsSheet_(spreadsheet);
+  if (!backupsSheet) {
+    backupsSheet = insertSheetAfter_(
+      spreadsheet,
+      PRODUCT_BACKUPS_SHEET_NAME_,
+      "Products"
+    );
+  }
+  ensureCanonicalHeaders_(backupsSheet, PRODUCT_BACKUPS_HEADERS);
+
+  var deletedSheet = findSheetByName_(spreadsheet, DELETED_RECORDS_SHEET_NAME_);
+  if (!deletedSheet) {
+    deletedSheet = insertSheetAfter_(
+      spreadsheet,
+      DELETED_RECORDS_SHEET_NAME_,
+      "Products"
+    );
+  }
+  ensureCanonicalHeaders_(deletedSheet, DELETED_RECORDS_HEADERS);
+
+  /* Remove a leftover blank default tab only after every canonical tab
+     exists, and only when it is safe to delete (more than one tab remains). */
+  var afterSheets = spreadsheet.getSheets();
+  if (afterSheets.length > 1) {
+    for (i = 0; i < afterSheets.length; i++) {
+      if (afterSheets[i].getName() === "Sheet1" && isBlankInitSheet_(afterSheets[i])) {
+        try {
+          spreadsheet.deleteSheet(afterSheets[i]);
+        } catch (errDeleteDefault) {}
+        break;
+      }
+    }
+  }
+  SpreadsheetApp.flush();
+}
+
+function ensureDatabaseStructure_(spreadsheet) {
+  if (!spreadsheet) throw new Error("A spreadsheet instance is required.");
+  var id = "";
+  try {
+    id = String(spreadsheet.getId() || "");
+  } catch (errId) {}
+  if (id && ensuredStructureSpreadsheetId_ === id) return;
+  if (ensuringDatabaseStructure_) return;
+  withLock_(function () {
+    if (id && ensuredStructureSpreadsheetId_ === id) return;
+    if (ensuringDatabaseStructure_) return;
+    ensuringDatabaseStructure_ = true;
+    try {
+      ensureDatabaseTabs_(spreadsheet);
+      if (id) ensuredStructureSpreadsheetId_ = id;
+    } finally {
+      ensuringDatabaseStructure_ = false;
+    }
+  });
+}
+
+/* Resolves the working spreadsheet safely:
+   1. Valid, accessible SPREADSHEET_ID property.
+   2. Active/bound spreadsheet (and persist its ID to SPREADSHEET_ID).
+   3. Under the script lock, re-check persisted/active state, then create a
+      dedicated Drive spreadsheet "Lurei Backend Database" and persist its ID.
+   A stale or inaccessible SPREADSHEET_ID never blocks recovery. */
+function resolveSpreadsheet_() {
+  if (cachedSpreadsheet_) return cachedSpreadsheet_;
+  var configuredId = String(prop_(SPREADSHEET_ID_PROPERTY_, "") || "").trim();
+  if (configuredId) {
+    try {
+      var configured = SpreadsheetApp.openById(configuredId);
+      if (configured) {
+        cachedSpreadsheet_ = configured;
+        return configured;
+      }
+    } catch (errConfigured) {}
+  }
+  var active = null;
+  try {
+    active = SpreadsheetApp.getActiveSpreadsheet();
+  } catch (errActive) {
+    active = null;
+  }
+  if (active) {
+    try {
+      var activeId = String(active.getId() || "").trim();
+      if (activeId && activeId !== configuredId) {
+        PropertiesService.getScriptProperties().setProperty(
+          SPREADSHEET_ID_PROPERTY_,
+          activeId
+        );
+      }
+    } catch (errSaveActive) {}
+    cachedSpreadsheet_ = active;
+    return active;
+  }
+  return withLock_(function () {
+    if (cachedSpreadsheet_) return cachedSpreadsheet_;
+    var latestId = String(prop_(SPREADSHEET_ID_PROPERTY_, "") || "").trim();
+    if (latestId) {
+      try {
+        var latest = SpreadsheetApp.openById(latestId);
+        if (latest) {
+          cachedSpreadsheet_ = latest;
+          return latest;
+        }
+      } catch (errLatest) {}
+    }
+    var activeNow = null;
+    try {
+      activeNow = SpreadsheetApp.getActiveSpreadsheet();
+    } catch (errActiveNow) {
+      activeNow = null;
+    }
+    if (activeNow) {
+      try {
+        var activeNowId = String(activeNow.getId() || "").trim();
+        if (activeNowId) {
+          PropertiesService.getScriptProperties().setProperty(
+            SPREADSHEET_ID_PROPERTY_,
+            activeNowId
+          );
+        }
+      } catch (errSaveNow) {}
+      cachedSpreadsheet_ = activeNow;
+      return activeNow;
+    }
+    var created = SpreadsheetApp.create(DATABASE_SPREADSHEET_TITLE_);
+    if (!created) {
+      throw new Error(
+        'Could not create the Drive spreadsheet "' + DATABASE_SPREADSHEET_TITLE_ + '".'
+      );
+    }
+    var createdId = "";
+    try {
+      createdId = String(created.getId() || "").trim();
+    } catch (errCreatedId) {}
+    if (!createdId) {
+      throw new Error(
+        'Created "' + DATABASE_SPREADSHEET_TITLE_ + '" but Drive returned no spreadsheet ID.'
+      );
+    }
+    try {
+      PropertiesService.getScriptProperties().setProperty(
+        SPREADSHEET_ID_PROPERTY_,
+        createdId
+      );
+    } catch (errSaveCreated) {
+      throw new Error(
+        'Created the database spreadsheet "' +
+          DATABASE_SPREADSHEET_TITLE_ +
+          '" (' +
+          createdId +
+          ") but could not save Script Property " +
+          SPREADSHEET_ID_PROPERTY_ +
+          ": " +
+          String((errSaveCreated && errSaveCreated.message) || errSaveCreated)
+      );
+    }
+    cachedSpreadsheet_ = created;
+    return created;
+  });
+}
+
+function ss_() {
+  var spreadsheet = resolveSpreadsheet_();
+  ensureDatabaseStructure_(spreadsheet);
+  return spreadsheet;
 }
 
 function ordersSheet_() {
-  return ss_().getSheetByName("Orders") || ss_().getSheets()[0];
+  var spreadsheet = ss_();
+  return spreadsheet.getSheetByName("Orders") || spreadsheet.getSheets()[0];
 }
 
 /* Null (not throw) when there is no Archived Orders tab yet — reads degrade
@@ -1162,38 +1482,7 @@ function ensureArchivedOrdersSheet_() {
 
 function ensureArchivedOrderHeaders_(sheet) {
   if (!sheet) return;
-  var lastRow = sheet.getLastRow();
-  var lastCol = sheet.getLastColumn();
-  var hasHeaderRow =
-    lastRow >= 1 && lastCol >= 1 && String(sheet.getRange(1, 1).getValue()) !== "";
-  if (!hasHeaderRow) {
-    sheet
-      .getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length)
-      .setValues([ARCHIVED_ORDER_HEADERS]);
-    sheet.getRange(1, 1, 1, ARCHIVED_ORDER_HEADERS.length).setFontWeight("bold");
-    return;
-  }
-  /* Existing Archived Orders tabs predate newer columns (notably
-     "Order Snapshot"). Append only the missing canonical headers so legacy
-     rows stay readable and new rows always persist the full snapshot. */
-  var head = headers_(sheet);
-  var present = {};
-  for (var i = 0; i < head.length; i++) {
-    var key = normalizeKey_(head[i]);
-    if (key) present[key] = true;
-  }
-  var nextCol = Math.max(lastCol, 1) + 1;
-  var added = false;
-  for (var h = 0; h < ARCHIVED_ORDER_HEADERS.length; h++) {
-    var canonical = ARCHIVED_ORDER_HEADERS[h];
-    var canonicalKey = normalizeKey_(canonical);
-    if (!canonicalKey || present[canonicalKey]) continue;
-    sheet.getRange(1, nextCol).setValue(canonical).setFontWeight("bold");
-    present[canonicalKey] = true;
-    nextCol++;
-    added = true;
-  }
-  if (added) SpreadsheetApp.flush();
+  ensureCanonicalHeaders_(sheet, ARCHIVED_ORDER_HEADERS);
 }
 
 var PRODUCT_SHEET_ALIASES_ = [
@@ -1202,7 +1491,7 @@ var PRODUCT_SHEET_ALIASES_ = [
   "productcatalog", "items", "stock",
 ];
 var PRODUCT_SHEET_EXCLUDE_PATTERN_ =
-  /(order|archive|backup|recycle|trash|bin|history|log|audit|setting|config|meta|summary|report|customer|user|admin|payment|invoice|deleted|tombstone|record)/;
+  /(order|archive|backup|recycle|trash|bin|history|log(?!ue)|audit|setting|config|meta|summary|report|customer|user|admin|payment|invoice|deleted|tombstone|record)/;
 
 function productSheetHeaderScore_(sheet) {
   if (!sheet) return { score: 0, hasTitle: false, hasPrice: false, hasImage: false, hasId: false };
@@ -1237,8 +1526,9 @@ function productSheetHeaderScore_(sheet) {
    header-signature scan (title + price/image) for renamed tabs. Sheets that
    look like Orders/backups/archives are always excluded. Null (not throw)
    when nothing matches — reads degrade to an explicit 0-row report. */
-function productsSheetInfo_() {
-  var sheets = ss_().getSheets();
+function productsSheetInfo_(spreadsheet) {
+  var ss = spreadsheet || ss_();
+  var sheets = ss.getSheets();
   var i, sheet, name, norm;
   var sheetNames = sheets.map(function (s) {
     return s.getName();
@@ -1353,22 +1643,12 @@ function ensureProductsSheet_() {
 /* Bootstrap the canonical header row on an empty Products tab only; an
    existing header row is never rewritten. */
 function ensureProductHeaders_(sheet) {
-  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 1) {
-    var first = String(sheet.getRange(1, 1).getValue());
-    if (first !== "") return; /* sheet already has its own header row */
-  }
-  sheet
-    .getRange(1, 1, 1, PRODUCT_HEADERS.length)
-    .setValues([PRODUCT_HEADERS]);
-  sheet.getRange(1, 1, 1, PRODUCT_HEADERS.length).setFontWeight("bold");
+  if (!sheet) return;
+  ensureCanonicalHeaders_(sheet, PRODUCT_HEADERS);
 }
 
 function backupsSheet_() {
-  var sheets = ss_().getSheets();
-  for (var i = 0; i < sheets.length; i++) {
-    if (sheets[i].getName() === "Product Backups") return sheets[i];
-  }
-  return null;
+  return findBackupsSheet_(ss_());
 }
 
 /* Get-or-create the append-only "Product Backups" tab, placed after the
@@ -1403,14 +1683,8 @@ function ensureBackupsSheet_() {
 }
 
 function ensureBackupHeaders_(sheet) {
-  if (sheet.getLastRow() >= 1 && sheet.getLastColumn() >= 1) {
-    var first = String(sheet.getRange(1, 1).getValue());
-    if (first !== "") return;
-  }
-  sheet
-    .getRange(1, 1, 1, PRODUCT_BACKUPS_HEADERS.length)
-    .setValues([PRODUCT_BACKUPS_HEADERS]);
-  sheet.getRange(1, 1, 1, PRODUCT_BACKUPS_HEADERS.length).setFontWeight("bold");
+  if (!sheet) return;
+  ensureCanonicalHeaders_(sheet, PRODUCT_BACKUPS_HEADERS);
 }
 
 function requireProducts_() {
@@ -2246,10 +2520,16 @@ function archiveOrder_(order) {
     }
     var markLiveDelivered = function () {
       /* Never touch a tombstoned live order (a deleted order must stay gone). */
-      if (!liveRow || tombstoneFor_(TOMBSTONE_TYPE_.ORDER, orderId)) return;
+      if (!liveRow || tombstoneFor_(TOMBSTONE_TYPE_.ORDER, orderId)) return false;
       try {
-        setCellByNames_(liveSheet, liveRow, ["Status", "status"], "delivered");
-      } catch (err) {}
+        var currentStatus = liveRowObj
+          ? String(pick_(liveRowObj, ["Status", "status"], "")).trim().toLowerCase()
+          : "";
+        if (currentStatus === "delivered") return false;
+        return setCellByNames_(liveSheet, liveRow, ["Status", "status"], "delivered") === true;
+      } catch (err) {
+        return false;
+      }
     };
 
     var sheet = ensureArchivedOrdersSheet_();
@@ -2262,6 +2542,7 @@ function archiveOrder_(order) {
       );
       /* Backfill legacy rows that predate the Order Snapshot column. Existing
          snapshots are never rewritten on retries. */
+      var existingChanged = false;
       if (!parseOrderSnapshotJson_(pick_(current, ["Order Snapshot", "orderSnapshot", "order_snapshot"], ""))) {
         var existingCompletedAt = String(
           pick_(current, ["Completed At", "completed_at"], "") ||
@@ -2279,12 +2560,14 @@ function archiveOrder_(order) {
             serializeOrderSnapshot_(backfilled)
           )
         ) {
-          SpreadsheetApp.flush();
-          bumpRevision_();
+          existingChanged = true;
         }
       }
-      markLiveDelivered();
-      SpreadsheetApp.flush();
+      var deliveredChanged = markLiveDelivered();
+      if (existingChanged || deliveredChanged) {
+        SpreadsheetApp.flush();
+        bumpRevision_();
+      }
       return {
         orderId: orderId,
         status: String(pick_(current, ["Status"], "Completed")),
@@ -2302,7 +2585,6 @@ function archiveOrder_(order) {
     snapshot.completedAt = snapshot.completedAt || completedAt;
     var record = buildArchivedOrderRecord_(snapshot, orderId, completedAt);
     appendByHeaders_(sheet, record);
-    SpreadsheetApp.flush();
     markLiveDelivered();
     SpreadsheetApp.flush();
     bumpRevision_();

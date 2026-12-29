@@ -2492,13 +2492,64 @@
       const normalizeOrderKey = (value) =>
         String(value === undefined || value === null ? "" : value).trim();
 
-      /* Server-confirmed tombstones for live orders and confirmed-log entries.
-         Once an ID is deleted it is dropped from server responses, local cache
-         merges and pending retries, so a stale poll or localStorage copy can
-         never resurrect it. Optimistic deletes add the ID before the network
-         round trip and roll back the set only if the server refuses. */
+      /* Server-confirmed tombstones are kept separate from optimistic (in-flight
+         local) deletions. Server sets are replaced with the exact tombstone
+         lists returned by each successful read, so an order restored on
+         another device stops being hidden as soon as the server confirms the
+         restore. Optimistic sets only hold deletions this tab is currently
+         applying, blocking stale polls/local merges until the server settles
+         or the optimistic delete is rolled back. */
       const serverDeletedOrderIds = new Set();
+      const optimisticDeletedOrderIds = new Set();
       const serverDeletedArchivedIds = new Set();
+      const optimisticDeletedArchivedIds = new Set();
+
+      /* Failed rollback cleanups of archived rows are persisted so the next
+         refresh retries backend.removeArchivedOrder until it succeeds. While a
+         key is pending it stays hidden locally (isArchivedDeleted), so the
+         server row cannot flash back into revenue in the meantime. */
+      const ARCHIVE_ROLLBACK_STORAGE_KEY = "lurei_pending_archive_rollbacks";
+      const pendingArchiveRollbackIds = new Set();
+      try {
+        const storedRollbacks = JSON.parse(
+          localStorage.getItem(ARCHIVE_ROLLBACK_STORAGE_KEY) || "[]"
+        );
+        if (Array.isArray(storedRollbacks)) {
+          storedRollbacks.forEach((value) => {
+            const key = normalizeOrderKey(value);
+            if (key) pendingArchiveRollbackIds.add(key);
+          });
+        }
+      } catch {}
+      const persistPendingArchiveRollbackIds = () => {
+        try {
+          const ids = Array.from(pendingArchiveRollbackIds);
+          if (ids.length) {
+            localStorage.setItem(ARCHIVE_ROLLBACK_STORAGE_KEY, JSON.stringify(ids));
+          } else {
+            localStorage.removeItem(ARCHIVE_ROLLBACK_STORAGE_KEY);
+          }
+        } catch (error) {
+          console.warn(
+            "[Monthly Report] could not persist pending archive rollbacks:",
+            error && error.message
+          );
+        }
+      };
+      const isOrderDeleted = (orderId) => {
+        const key = normalizeOrderKey(orderId);
+        return (
+          serverDeletedOrderIds.has(key) || optimisticDeletedOrderIds.has(key)
+        );
+      };
+      const isArchivedDeleted = (orderId) => {
+        const key = normalizeOrderKey(orderId);
+        return (
+          serverDeletedArchivedIds.has(key) ||
+          optimisticDeletedArchivedIds.has(key) ||
+          pendingArchiveRollbackIds.has(key)
+        );
+      };
 
       /* Monotonic mutation generations: every optimistic order/log edit bumps
          its counter, and in-flight loads discard responses captured before the
@@ -2570,9 +2621,7 @@
             .map(normalizeOrder)
             .filter(Boolean)
             .filter(
-              (order) =>
-                !backendReady ||
-                !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
+              (order) => !backendReady || !isOrderDeleted(order.orderId)
             );
         } catch {
           return [];
@@ -2594,16 +2643,14 @@
          that was deleted on the server. */
       const mergeLocalPendingOrders = (serverOrders) => {
         const base = (Array.isArray(serverOrders) ? serverOrders : []).filter(
-          (order) =>
-            !order ||
-            !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
+          (order) => !order || !isOrderDeleted(order.orderId)
         );
         const seen = new Set(base.map((order) => normalizeOrderKey(order.orderId)));
         const pending = readLocalOrders()
           .filter(
             (order) =>
               order._syncPending === true &&
-              !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId)) &&
+              !isOrderDeleted(order.orderId) &&
               !seen.has(normalizeOrderKey(order.orderId))
           )
           .sort(
@@ -2631,9 +2678,7 @@
       const persistOrdersLocally = (orders) => {
         try {
           const safe = (Array.isArray(orders) ? orders : []).filter(
-            (order) =>
-              !order ||
-              !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
+            (order) => !order || !isOrderDeleted(order.orderId)
           );
           localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(safe));
           return true;
@@ -3008,15 +3053,28 @@
                 ? result
                 : [];
             const tombstoned = deletedIdsFromResult(result, "order");
-            tombstoned.forEach((id) => serverDeletedOrderIds.add(id));
+            const hasTombstoneMeta = Boolean(
+              result &&
+                (result.hasMeta === true ||
+                  Array.isArray(result.deletedIds) ||
+                  Array.isArray(result.tombstones))
+            );
+            if (hasTombstoneMeta) {
+              /* Exact server tombstone list: stale local tombstones cleared
+                 when another device restores an order. */
+              serverDeletedOrderIds.clear();
+              tombstoned.forEach((id) => serverDeletedOrderIds.add(id));
+            } else {
+              tombstoned.forEach((id) => serverDeletedOrderIds.add(id));
+            }
+            /* Server-confirmed deletes supersede this tab's optimistic copy;
+               keep other optimistic deletes blocking stale merges. */
+            tombstoned.forEach((id) => optimisticDeletedOrderIds.delete(id));
             if (tombstoned.length) scrubLocalOrdersByIds(tombstoned);
             const list = rows
               .map(fromBackendRow)
               .filter(Boolean)
-              .filter(
-                (order) =>
-                  !serverDeletedOrderIds.has(normalizeOrderKey(order.orderId))
-              );
+              .filter((order) => !isOrderDeleted(order.orderId));
             /* Sheet row order is oldest-first; renderOverview()/renderOrders()
                take the newest slice from the end. Never reverse here: the
                optimistic rollback helper (restoreAt) relies on oldest-first. */
@@ -3531,6 +3589,95 @@
         return next;
       };
 
+      /* Verifies an ambiguous mutation failure against the server. A DELETE
+         response can be lost after the server already applied the mutation;
+         rolling back the archive in that case would delete the only filed
+         copy of the sale. Returns { checked, deleted } where checked=false
+         means the server could not be read, so no destructive server-side
+         archive cleanup should be attempted. */
+      const checkServerOrderDeleted = async (orderId) => {
+        if (!backendReady || !backend || typeof backend.fetchOrdersResult !== "function") {
+          return { checked: false, deleted: false, tombstoned: false };
+        }
+        try {
+          const result = await withSyncRetry(() => backend.fetchOrdersResult());
+          const key = normalizeOrderKey(orderId);
+          const tombstoned = deletedIdsFromResult(result, "order").some(
+            (id) => normalizeOrderKey(id) === key
+          );
+          if (tombstoned) {
+            return { checked: true, deleted: true, tombstoned: true };
+          }
+          const rows = Array.isArray(result && result.orders)
+            ? result.orders
+            : Array.isArray(result)
+              ? result
+              : null;
+          if (!rows) return { checked: false, deleted: false, tombstoned: false };
+          const livePresent = rows.some((row) => {
+            const parsed = fromBackendRow(row);
+            const id = parsed
+              ? parsed.orderId
+              : rowValue(row, "Order ID", "orderId", "order_id", "id");
+            return normalizeOrderKey(id) === key;
+          });
+          if (!livePresent) {
+            return { checked: true, deleted: true, tombstoned: false };
+          }
+          return { checked: true, deleted: false, tombstoned: false };
+        } catch (verifyError) {
+          console.warn(
+            "[Orders] could not verify server delete state:",
+            verifyError && verifyError.message
+          );
+          return { checked: false, deleted: false, tombstoned: false };
+        }
+      };
+
+      const checkServerArchivedOrderDeleted = async (orderId) => {
+        if (
+          !backendReady ||
+          !backend ||
+          typeof backend.fetchCompletedOrdersResult !== "function"
+        ) {
+          return { checked: false, deleted: false, tombstoned: false };
+        }
+        try {
+          const result = await withSyncRetry(() =>
+            backend.fetchCompletedOrdersResult()
+          );
+          const key = normalizeOrderKey(orderId);
+          const tombstoned = deletedIdsFromResult(result, "archivedorder").some(
+            (id) => normalizeOrderKey(id) === key
+          );
+          if (tombstoned) {
+            return { checked: true, deleted: true, tombstoned: true };
+          }
+          const rows = Array.isArray(result && result.archivedOrders)
+            ? result.archivedOrders
+            : Array.isArray(result && result.orders)
+              ? result.orders
+              : Array.isArray(result)
+                ? result
+                : null;
+          if (!rows) return { checked: false, deleted: false, tombstoned: false };
+          const present = rows.some((row) => {
+            const id = rowValue(row, "Order ID", "orderId", "order_id", "id");
+            return normalizeOrderKey(id) === key;
+          });
+          if (!present) {
+            return { checked: true, deleted: true, tombstoned: false };
+          }
+          return { checked: true, deleted: false, tombstoned: false };
+        } catch (verifyError) {
+          console.warn(
+            "[Monthly Report] could not verify server delete state:",
+            verifyError && verifyError.message
+          );
+          return { checked: false, deleted: false, tombstoned: false };
+        }
+      };
+
       /* Files the order to the Monthly Report, then clears it from the live board.
          This is the only path by which a sale ever becomes revenue.
 
@@ -3574,7 +3721,7 @@
              local pending merge from re-adding the row mid-request. */
           bumpOrdersMutationGeneration();
           if (backendReady) {
-            serverDeletedOrderIds.add(normalizeOrderKey(orderId));
+            optimisticDeletedOrderIds.add(normalizeOrderKey(orderId));
             backendOrders = (backendOrders || []).filter((order) => order.orderId !== orderId);
           } else {
             writeOrders(readOrders().filter((order) => order.orderId !== orderId));
@@ -3613,19 +3760,56 @@
             if (archivePushSucceeded) clearDashboardError("report-pending");
             return true;
           })
-          .catch((error) => {
+          .catch(async (error) => {
             console.warn("[Orders] removal failed:", error && error.message);
+            /* The response may have been lost after the server applied the
+               DELETE; verify before undoing the archive so the only copy of
+               the sale is never deleted. */
+            const serverCheck = await checkServerOrderDeleted(orderId);
+            if (serverCheck.checked && serverCheck.deleted) {
+              if (backendReady) scrubLocalOrdersByIds([orderId]);
+              try {
+                await loadOrders({ silent: true });
+              } catch {}
+              if (archivePushSucceeded) clearDashboardError("report-pending");
+              showToast("Order archived in the Monthly Report and removed from Live Orders.");
+              return true;
+            }
+            if (!serverCheck.checked) {
+              /* Outcome is unknown: restore the live row locally but keep the
+                 archive entry intact. The next successful refresh reconciles
+                 against server tombstones without risking archive loss. */
+              if (backendReady) {
+                optimisticDeletedOrderIds.delete(normalizeOrderKey(orderId));
+                bumpOrdersMutationGeneration();
+                backendOrders = restoreAt(backendOrders, target, index);
+              }
+              const message =
+                "Could not confirm whether order " + orderId +
+                " was removed. Its archive copy was kept; refresh to reconcile.";
+              showToast(message);
+              showDashboardError(message, "orders");
+              renderAll();
+              return false;
+            }
             /* Put the order back where it was and drop the log entry that was
                written for it, so the two tables cannot disagree. Back at its own
                index, not appended: the list is oldest-first and a rollback must
                not shuffle the board around the row it is restoring. */
             if (backendReady) {
-              serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
+              optimisticDeletedOrderIds.delete(normalizeOrderKey(orderId));
               bumpOrdersMutationGeneration();
               backendOrders = restoreAt(backendOrders, target, index);
             }
-            removeArchivedOrder(orderId);
+            const cleanupOk = await removeArchivedOrder(orderId);
             clearDashboardError("report-pending");
+            if (!cleanupOk) {
+              showDashboardError(
+                "Order " + orderId +
+                  " was not removed, and its archive rollback is still pending. It will retry on refresh.",
+                "report-pending"
+              );
+            }
             const message =
               "Could not remove order " + orderId + ". Nothing was filed — please retry.";
             showToast(message);
@@ -3676,7 +3860,7 @@
            optimistic tombstone blocks stale polls from re-merging it. */
         bumpOrdersMutationGeneration();
         if (backendReady) {
-          serverDeletedOrderIds.add(normalizeOrderKey(orderId));
+          optimisticDeletedOrderIds.add(normalizeOrderKey(orderId));
           backendOrders = (backendOrders || []).filter((order) => normalizeOrderKey(order.orderId) !== normalizeOrderKey(orderId));
         } else {
           writeOrders(readOrders().filter((order) => normalizeOrderKey(order.orderId) !== normalizeOrderKey(orderId)));
@@ -3710,19 +3894,54 @@
             showToast("Order archived in the Monthly Report and removed from Live Orders.");
             return true;
           })
-          .catch((error) => {
+          .catch(async (error) => {
             console.warn("[Orders] delete failed:", error && error.message);
+            /* The DELETE may have committed even though the response was lost;
+               check server state before undoing the archive copy. */
+            const serverCheck = await checkServerOrderDeleted(orderId);
+            if (serverCheck.checked && serverCheck.deleted) {
+              if (backendReady) scrubLocalOrdersByIds([orderId]);
+              try {
+                await loadOrders({ silent: true });
+              } catch {}
+              if (archivePushSucceeded) clearDashboardError("report-pending");
+              showToast("Order archived in the Monthly Report and removed from Live Orders.");
+              return true;
+            }
+            if (!serverCheck.checked) {
+              optimisticDeletedOrderIds.delete(normalizeOrderKey(orderId));
+              bumpOrdersMutationGeneration();
+              if (backendReady) {
+                backendOrders = restoreAt(backendOrders, target, index);
+              } else {
+                writeOrders(restoreAt(readOrders(), target, index));
+              }
+              const message =
+                "Could not confirm whether order " + orderId +
+                " was deleted. Its archive copy was kept; refresh to reconcile.";
+              renderAll();
+              showToast(message);
+              showDashboardError(message, "orders");
+              return false;
+            }
             /* Put the order back where it was and remove the archive entry
                that was written for it, so the board and report agree. */
-            serverDeletedOrderIds.delete(normalizeOrderKey(orderId));
+            optimisticDeletedOrderIds.delete(normalizeOrderKey(orderId));
             bumpOrdersMutationGeneration();
             if (backendReady) {
               backendOrders = restoreAt(backendOrders, target, index);
             } else {
               writeOrders(restoreAt(readOrders(), target, index));
             }
-            removeArchivedOrder(orderId);
+            const cleanupOk = await removeArchivedOrder(orderId);
             clearDashboardError("report-pending");
+            if (!cleanupOk) {
+              showDashboardError(
+                "Order " + orderId +
+                  " was not deleted, and its archive rollback is still pending. It will retry on refresh.",
+                "report-pending"
+              );
+            }
             if (isAuthFailure(error)) {
               renderAll();
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
@@ -3852,7 +4071,10 @@
         bumpArchivedMutationGeneration();
         bumpOrdersMutationGeneration();
         serverDeletedArchivedIds.delete(key);
+        optimisticDeletedArchivedIds.delete(key);
         serverDeletedOrderIds.delete(key);
+        optimisticDeletedOrderIds.delete(key);
+        if (pendingArchiveRollbackIds.delete(key)) persistPendingArchiveRollbackIds();
         archivedOrders = archivedOrders.filter((item) => normalizeOrderKey(item.orderId) !== key);
         writeStoredArchive();
         if (backendReady) {
@@ -3926,7 +4148,9 @@
 
         const restoreLocalState = () => {
           serverDeletedArchivedIds.delete(key);
+          optimisticDeletedArchivedIds.delete(key);
           serverDeletedOrderIds.delete(key);
+          optimisticDeletedOrderIds.delete(key);
           bumpArchivedMutationGeneration();
           bumpOrdersMutationGeneration();
           archivedOrders = archivedOrders
@@ -3949,8 +4173,8 @@
 
         bumpArchivedMutationGeneration();
         bumpOrdersMutationGeneration();
-        serverDeletedArchivedIds.add(key);
-        serverDeletedOrderIds.add(key);
+        optimisticDeletedArchivedIds.add(key);
+        optimisticDeletedOrderIds.add(key);
         archivedOrders = archivedOrders.filter((entry) => normalizeOrderKey(entry.orderId) !== key);
         if (liveTarget) {
           if (backendReady) {
@@ -3978,14 +4202,38 @@
           .deleteCompletedOrder(orderId))
           .then(() => {
             scrubLocalOrdersByIds([orderId]);
+            /* Confirmed permanent delete tombstones both record types. */
+            serverDeletedArchivedIds.add(key);
+            serverDeletedOrderIds.add(key);
+            optimisticDeletedArchivedIds.delete(key);
+            optimisticDeletedOrderIds.delete(key);
             return loadArchivedOrders({ silent: true });
           })
+          .then(() => loadOrders({ silent: true }))
           .then(() => {
             showToast("Order permanently deleted.");
             return true;
           })
-          .catch((error) => {
+          .catch(async (error) => {
             console.warn("[Monthly Report] log delete failed:", error && error.message);
+            /* Verify before rolling back: the permanent delete may have landed
+               even though its response was lost. */
+            const serverCheck = await checkServerArchivedOrderDeleted(orderId);
+            if (serverCheck.checked && serverCheck.deleted) {
+              serverDeletedArchivedIds.add(key);
+              serverDeletedOrderIds.add(key);
+              optimisticDeletedArchivedIds.delete(key);
+              optimisticDeletedOrderIds.delete(key);
+              scrubLocalOrdersByIds([orderId]);
+              try {
+                await loadArchivedOrders({ silent: true });
+              } catch {}
+              try {
+                await loadOrders({ silent: true });
+              } catch {}
+              showToast("Order permanently deleted.");
+              return true;
+            }
             restoreLocalState();
             if (isAuthFailure(error)) {
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
@@ -5987,10 +6235,7 @@
           return parsed
             .map(normalizeArchivedOrder)
             .filter(Boolean)
-            .filter(
-              (entry) =>
-                !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
-            );
+            .filter((entry) => !isArchivedDeleted(entry.orderId));
         } catch {
           return [];
         }
@@ -5999,8 +6244,7 @@
       const writeStoredArchive = () => {
         try {
           const safe = (archivedOrders || []).filter(
-            (entry) =>
-              !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+            (entry) => !isArchivedDeleted(entry.orderId)
           );
           localStorage.setItem(LOG_STORAGE_KEY, JSON.stringify(safe));
         } catch (error) {
@@ -6038,13 +6282,19 @@
 
         bumpArchivedMutationGeneration();
         /* Explicit re-filing clears any stale local archived tombstone for this
-           id so the server archive push is allowed to run. */
-        serverDeletedArchivedIds.delete(normalizeOrderKey(record.orderId));
+           id and cancels a pending rollback cleanup so the server archive push
+           is allowed to run. */
+        const recordKey = normalizeOrderKey(record.orderId);
+        serverDeletedArchivedIds.delete(recordKey);
+        optimisticDeletedArchivedIds.delete(recordKey);
+        if (pendingArchiveRollbackIds.delete(recordKey)) {
+          persistPendingArchiveRollbackIds();
+        }
 
         /* Keyed on orderId, so completing the same order twice updates the one
            entry rather than double-counting it against the month totals. */
         archivedOrders = archivedOrders
-          .filter((entry) => normalizeOrderKey(entry.orderId) !== normalizeOrderKey(record.orderId))
+          .filter((entry) => normalizeOrderKey(entry.orderId) !== recordKey)
           .concat([record]);
         sortArchivedOrders();
         writeStoredArchive();
@@ -6053,14 +6303,38 @@
       };
 
       /* Undoes an archive. Only reached when the live row could not actually be
-         removed, so the log and the dashboard cannot disagree about one sale. */
-      const removeArchivedOrder = (orderId) => {
+         removed, so the log and the dashboard cannot disagree about one sale.
+         Awaits the server cleanup and persists failed cleanups so the next
+         refresh retries instead of leaving phantom revenue on the server. */
+      const removeArchivedOrder = async (orderId) => {
         const removedKey = normalizeOrderKey(orderId);
+        if (!removedKey) return true;
         bumpArchivedMutationGeneration();
-        serverDeletedArchivedIds.add(removedKey);
-        archivedOrders = archivedOrders.filter((entry) => normalizeOrderKey(entry.orderId) !== removedKey);
+        optimisticDeletedArchivedIds.add(removedKey);
+        archivedOrders = archivedOrders.filter(
+          (entry) => normalizeOrderKey(entry.orderId) !== removedKey
+        );
         writeStoredArchive();
-        removeArchivedFromBackend(orderId);
+        if (
+          !backendReady ||
+          !backend ||
+          typeof backend.removeArchivedOrder !== "function"
+        ) {
+          optimisticDeletedArchivedIds.delete(removedKey);
+          pendingArchiveRollbackIds.delete(removedKey);
+          persistPendingArchiveRollbackIds();
+          return true;
+        }
+        const removed = await removeArchivedFromBackend(orderId);
+        if (removed) {
+          pendingArchiveRollbackIds.delete(removedKey);
+          persistPendingArchiveRollbackIds();
+          optimisticDeletedArchivedIds.delete(removedKey);
+          return true;
+        }
+        pendingArchiveRollbackIds.add(removedKey);
+        persistPendingArchiveRollbackIds();
+        return false;
       };
 
       const markArchivedPushResult = (orderId, pending, message) => {
@@ -6078,7 +6352,7 @@
         }
         /* Never re-archive an entry that was explicitly deleted from the log:
            a server archive of it would resurrect the deleted order. */
-        if (serverDeletedArchivedIds.has(normalizeOrderKey(record.orderId))) {
+        if (isArchivedDeleted(record.orderId)) {
           markArchivedPushResult(record.orderId, false, "");
           return Promise.resolve(false);
         }
@@ -6108,6 +6382,47 @@
         });
       };
 
+      /* Retries persisted archive-rollback removals before the log is fetched.
+         While a rollback is pending its ID stays hidden by isArchivedDeleted(),
+         so a still-present server row cannot flash back into revenue. */
+      let archivedRollbackInFlight = false;
+      const retryPendingArchivedRollbacks = () => {
+        if (
+          !backendReady ||
+          !backend ||
+          typeof backend.removeArchivedOrder !== "function" ||
+          archivedRollbackInFlight ||
+          pendingArchiveRollbackIds.size === 0
+        ) {
+          return Promise.resolve();
+        }
+        const ids = Array.from(pendingArchiveRollbackIds);
+        archivedRollbackInFlight = true;
+        return ids
+          .reduce(
+            (chain, id) =>
+              chain.then(() =>
+                backend
+                  .removeArchivedOrder(id)
+                  .then(() => {
+                    pendingArchiveRollbackIds.delete(id);
+                    optimisticDeletedArchivedIds.delete(id);
+                    persistPendingArchiveRollbackIds();
+                  })
+                  .catch((error) => {
+                    console.warn(
+                      "[Monthly Report] archive rollback retry failed for " + id + ":",
+                      error && error.message
+                    );
+                  })
+              ),
+            Promise.resolve()
+          )
+          .finally(() => {
+            archivedRollbackInFlight = false;
+          });
+      };
+
       /* Retry any confirmed orders that were filed while the server write
          failed. They stay visible in the Monthly Report (flagged pending)
          until the server confirms them; a success clears the flag. */
@@ -6115,19 +6430,18 @@
       const retryPendingArchivedPushes = () => {
         if (!backendReady || archivedPushInFlight) return Promise.resolve();
         const blocked = archivedOrders.filter((entry) =>
-          serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+          isArchivedDeleted(entry.orderId)
         );
         if (blocked.length) {
           archivedOrders = archivedOrders.filter(
-            (entry) => !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+            (entry) => !isArchivedDeleted(entry.orderId)
           );
           writeStoredArchive();
           renderAll();
         }
         const pending = archivedOrders.filter(
           (entry) =>
-            entry._pendingPush === true &&
-            !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+            entry._pendingPush === true && !isArchivedDeleted(entry.orderId)
         );
         if (!pending.length) {
           clearDashboardError("report-pending");
@@ -6207,7 +6521,8 @@
 
         archivedInFlight = true;
         const loadGeneration = archivedMutationGeneration;
-        return fetchArchivedOrdersForDashboard()
+        return retryPendingArchivedRollbacks()
+          .then(() => fetchArchivedOrdersForDashboard())
           .then((result) => {
             if (archivedMutationGeneration !== loadGeneration) {
               archivedReloadQueued = true;
@@ -6221,7 +6536,21 @@
                   ? result
                   : [];
             const tombstoned = deletedIdsFromResult(result, "archivedorder");
-            tombstoned.forEach((id) => serverDeletedArchivedIds.add(id));
+            const hasTombstoneMeta = Boolean(
+              result &&
+                (result.hasMeta === true ||
+                  Array.isArray(result.deletedIds) ||
+                  Array.isArray(result.tombstones))
+            );
+            if (hasTombstoneMeta) {
+              /* Exact server tombstone list: clear stale local hides when
+                 another device restores an archived order. */
+              serverDeletedArchivedIds.clear();
+              tombstoned.forEach((id) => serverDeletedArchivedIds.add(id));
+            } else {
+              tombstoned.forEach((id) => serverDeletedArchivedIds.add(id));
+            }
+            tombstoned.forEach((id) => optimisticDeletedArchivedIds.delete(id));
             const serverList = rows
               .map(fromCompletedRow)
               .filter(Boolean)
@@ -6230,13 +6559,9 @@
                 record._pushError = "";
                 return record;
               })
-              .filter(
-                (record) =>
-                  !serverDeletedArchivedIds.has(normalizeOrderKey(record.orderId))
-              );
+              .filter((record) => !isArchivedDeleted(record.orderId));
             const localEntries = readStoredArchive().filter(
-              (entry) =>
-                !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+              (entry) => !isArchivedDeleted(entry.orderId)
             );
             const merged = [];
             const seen = new Set();
@@ -6267,7 +6592,7 @@
             localEntries.forEach((entry) => {
               const id = normalizeOrderKey(entry.orderId);
               if (seen.has(id)) return;
-              if (serverDeletedArchivedIds.has(id)) return;
+              if (isArchivedDeleted(id)) return;
               if (entry._pendingPush === true) {
                 seen.add(id);
                 merged.push(entry);
@@ -6275,8 +6600,7 @@
             });
 
             archivedOrders = merged.filter(
-              (entry) =>
-                !serverDeletedArchivedIds.has(normalizeOrderKey(entry.orderId))
+              (entry) => !isArchivedDeleted(entry.orderId)
             );
             sortArchivedOrders();
             writeStoredArchive();
