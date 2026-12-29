@@ -54,7 +54,7 @@
     /* Same-origin Vercel serverless relay (api/gas.js). Used only when the
        direct cross-origin Apps Script request is blocked by the browser. */
     APPS_SCRIPT_PROXY_PATH: "/api/gas",
-    REQUEST_TIMEOUT_MS: 12000,
+    REQUEST_TIMEOUT_MS: 25000,
     PAGE_SIZE: 4,
     CURRENCY_RATE: 26.08, // 1 AED = 26.08 INR
     CONTACT_EMAIL: "lureiaccessories@gmail.com",

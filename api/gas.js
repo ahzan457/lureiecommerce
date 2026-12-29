@@ -68,7 +68,7 @@ const ALLOWED_ACTIONS = new Set([
 
 const MAX_REQUEST_BYTES = 12 * 1024 * 1024;
 const MAX_RESPONSE_BYTES = 24 * 1024 * 1024;
-const UPSTREAM_TIMEOUT_MS = 11000;
+const UPSTREAM_TIMEOUT_MS = 20000;
 const MAX_REDIRECTS = 5;
 
 function sendJson(res, statusCode, body) {
@@ -79,7 +79,9 @@ function sendJson(res, statusCode, body) {
   const text = JSON.stringify(body);
   res.statusCode = safeStatus;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
-  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.end(text);
 }
@@ -218,6 +220,8 @@ function requestUpstream(targetUrl, method, body, redirectsLeft, isInitial) {
     const lib = parsedUrl.protocol === "http:" ? http : https;
     const headers = {
       Accept: "application/json",
+      "Cache-Control": "no-cache",
+      Pragma: "no-cache",
       "User-Agent": "Lurei-GAS-Relay/1.0",
     };
     if (method === "POST" && body) {
@@ -299,7 +303,9 @@ function requestUpstream(targetUrl, method, body, redirectsLeft, isInitial) {
 }
 
 module.exports = async function handler(req, res) {
-  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+  res.setHeader("Pragma", "no-cache");
+  res.setHeader("Expires", "0");
 
   if (req.method === "OPTIONS") {
     res.statusCode = 204;
@@ -378,6 +384,8 @@ module.exports = async function handler(req, res) {
     upstream.searchParams.append(key, value);
   });
   if (!upstream.searchParams.has("action")) upstream.searchParams.set("action", action);
+  /* Always bypass intermediate caches server-side too, not just in browsers. */
+  if (!upstream.searchParams.has("_t")) upstream.searchParams.set("_t", String(Date.now()));
 
   const startedAt = Date.now();
   try {

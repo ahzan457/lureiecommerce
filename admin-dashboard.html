@@ -2766,7 +2766,7 @@
          unavailable. Mirrors gasRequest's timeout, status, empty and HTML
          handling so a fallback can never surface a raw "Failed to fetch". */
       const dashboardFetchWithTimeout = async (url, options, timeoutMs, label) => {
-        const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 12000;
+        const limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 25000;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), limit);
         try {
@@ -2934,7 +2934,7 @@
             response = await dashboardFetchWithTimeout(
               url,
               options,
-              12000,
+              25000,
               transport === "relay" ? "Lurei admin relay" : "Google Apps Script backend"
             );
           } catch (networkError) {
