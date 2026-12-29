@@ -7290,6 +7290,29 @@
   var store = catalogue.store;
   var CATEGORIES = catalogue.categories;
 
+  /* Image pipeline defaults local to this scope. The catalogue API exposes
+     tuned overrides, but these fallbacks keep progressive canvas compression
+     and the Drive/URL upload fallback self-contained so an out-of-scope
+     constant can never throw ReferenceError or block publishing. */
+  var MAX_IMAGE_EDGE = 1200;
+  var ULTRA_LIGHT_IMAGE_EDGE = 640;
+  var IMAGE_QUALITY = 0.8;
+  var IMAGE_TARGET_MAX_BYTES = 30 * 1024;
+  var IMAGE_DATA_URL_SAFE_CHARS = 42100;
+  var IMAGE_DATA_URL_UPLOAD_MAX_CHARS = 2000000;
+  var IMAGE_MIN_QUALITY = 0.45;
+  var IMAGE_ULTRA_QUALITY = 0.35;
+
+  var safeImageDataUrlChars = function () {
+    var configured = Number(catalogue.imageDataUrlSafeChars);
+    return configured > 0 ? configured : IMAGE_DATA_URL_SAFE_CHARS;
+  };
+
+  var maxImageDataUrlChars = function () {
+    var configured = Number(catalogue.imageDataUrlUploadMaxChars);
+    return configured > 0 ? configured : IMAGE_DATA_URL_UPLOAD_MAX_CHARS;
+  };
+
   var GRID_IDS = ["collections-container", "products-container", "new-in-grid"];
 
   var grid = null;
@@ -7878,8 +7901,8 @@
       /* Only write when something actually changes: this runs from a
          MutationObserver, and re-assigning textContent is itself a mutation
          that would re-trigger the observer forever. */
-      var label = soldOut ? "RESTOCK" : "REMOVE / OUT OF STOCK";
-      if (stockBtn.textContent !== label) stockBtn.textContent = label;
+      var actionLabel = soldOut ? "RESTOCK" : "REMOVE / OUT OF STOCK";
+      if (stockBtn.textContent !== actionLabel) stockBtn.textContent = actionLabel;
       stockBtn.classList.toggle("is-warn", soldOut);
       return;
     }
@@ -8403,8 +8426,8 @@
     var minQuality = Number(catalogue.imageMinQuality) || IMAGE_MIN_QUALITY;
     var ultraEdge = Math.max(32, Number(catalogue.ultraLightImageEdge) || ULTRA_LIGHT_IMAGE_EDGE);
     var ultraQuality = Number(catalogue.imageUltraQuality) || IMAGE_ULTRA_QUALITY;
-    var safeChars = IMAGE_DATA_URL_SAFE_CHARS;
-    var uploadMaxChars = Number(catalogue.imageDataUrlUploadMaxChars) || IMAGE_DATA_URL_UPLOAD_MAX_CHARS;
+    var safeChars = safeImageDataUrlChars();
+    var uploadMaxChars = maxImageDataUrlChars();
     var bestSafe = null;
     var bestFallback = null;
     var failures = 0;
@@ -8631,8 +8654,8 @@
     if (!file || !/^image\//.test(file.type)) {
       return Promise.reject(new Error("Please choose an image file (JPG, PNG or WebP)."));
     }
-    var maxChars =
-      Number(catalogue.imageDataUrlUploadMaxChars) || IMAGE_DATA_URL_UPLOAD_MAX_CHARS;
+    var maxChars = maxImageDataUrlChars();
+    var safeChars = safeImageDataUrlChars();
 
     var rawFallback = function () {
       return readFileAsDataUrl(file).then(function (rawDataUrl) {
@@ -8641,7 +8664,7 @@
             "That image could not be prepared for upload. Try a smaller JPG, PNG or WebP photo."
           );
         }
-        if (rawDataUrl.length <= IMAGE_DATA_URL_SAFE_CHARS) return rawDataUrl;
+        if (rawDataUrl.length <= safeChars) return rawDataUrl;
         return hostFallbackImage(rawDataUrl).then(function (hosted) {
           return hosted || rawDataUrl;
         });
@@ -8657,7 +8680,7 @@
           compressed = null;
         }
         if (isUploadShape(compressed, maxChars)) {
-          if (compressed.length <= IMAGE_DATA_URL_SAFE_CHARS) return compressed;
+          if (compressed.length <= safeChars) return compressed;
           /* Over the inline Sheets cell cap: try an immediate Drive upload;
              if that is unavailable, return the complete data URL and let the
              backend host it during live sync instead of blocking publish. */
