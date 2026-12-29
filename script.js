@@ -9607,16 +9607,6 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     }
     body.appendChild(price);
 
-    /* Exact storage timestamp, straight off the product record — every
-       card displays exactly when its piece entered LURÉI storage. */
-    const addedStamp = formatDateAdded(product.dateAdded);
-    if (addedStamp) {
-      const added = document.createElement("p");
-      added.className = "product-card__added";
-      added.textContent = `Added ${addedStamp}`;
-      body.appendChild(added);
-    }
-
     const cta = document.createElement("button");
     cta.className = "product-card__cta";
     cta.type = "button";
@@ -9860,7 +9850,22 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
   };
 
   const newInProducts = () => {
-    return catalogueAdditions();
+    const additions = catalogueAdditions();
+    if (additions.length) return additions;
+
+    /* No admin-published arrivals yet: fall back to the newest catalogue
+       pieces so the New In page is never blank while products exist. */
+    const stampOf = (product) => {
+      const raw = product && product.dateAdded;
+      if (!raw) return 0;
+      const parsed = typeof raw === "number" ? raw : Date.parse(String(raw));
+      return isNaN(parsed) ? 0 : parsed;
+    };
+    const fallback = (Array.isArray(catalogue) ? catalogue : [])
+      .map((product, index) => ({ product, index }))
+      .sort((a, b) => stampOf(b.product) - stampOf(a.product) || a.index - b.index)
+      .map((entry) => entry.product);
+    return fallback.slice(0, 12);
   };
 
   const renderNewIn = () => {
@@ -9918,15 +9923,6 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
       title.className = "new-in-card__title";
       title.textContent = product.title;
 
-      /* Exact storage timestamp of the publish, so "New In" is evidence:
-         the shopper sees precisely when the piece entered the catalogue. */
-      const addedStamp = formatDateAdded(product.dateAdded);
-      const added = addedStamp ? document.createElement("p") : null;
-      if (added) {
-        added.className = "new-in-card__date";
-        added.textContent = `Added ${addedStamp}`;
-      }
-
       const desc = document.createElement("p");
       desc.className = "new-in-card__desc";
       desc.textContent = product.description || "A handcrafted piece.";
@@ -9949,7 +9945,6 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
       if (soldOut) cta.disabled = true;
 
       body.append(title);
-      if (added) body.append(added);
       body.append(desc, price, cta);
       card.append(media, body);
       fragment.appendChild(card);

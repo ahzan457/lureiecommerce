@@ -1432,17 +1432,6 @@ body:not(.admin-page) select {
   color: var(--color-muted);
 }
 
-/* Exact storage timestamp of the product record ("200% guarantee" label).
-   Deliberately whisper-quiet: evidence, not decoration. */
-.product-card__added {
-  margin-top: 2px;
-  font-size: 0.62rem;
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #9C9687;
-}
-
 .product-card__category {
   font-size: 0.64rem;
   font-weight: 500;
@@ -3211,16 +3200,6 @@ box-shadow: -28px 0 70px -30px rgba(26, 26, 26, 0.4);
   font-size: 0.84rem;
   line-height: 1.5;
   color: #8A8578;
-}
-
-/* Exact storage timestamp under the arrivals title. */
-.new-in-card__date {
-  margin: 0.15rem 0 0;
-  font-size: 0.62rem;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: #B09A63;
 }
 
 .new-in-card__price {
