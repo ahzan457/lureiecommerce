@@ -193,7 +193,7 @@ var TOMBSTONE_TYPE_ = {
   PRODUCT: "product",
 };
 var DATA_REVISION_PROPERTY_ = "LUREI_DATA_REVISION";
-var CODE_VERSION_ = "lurei-backend-2026-12-29-v5";
+var CODE_VERSION_ = "lurei-backend-2026-12-29-v6";
 
 /* Per-execution caches. Apps Script isolates each web request, so these only
    avoid reopening/revalidating the same workbook repeatedly within one call. */
@@ -4026,11 +4026,78 @@ function updateStock_(id, stock) {
   });
 }
 
+/* Extras (Type, Badge, Stock, Out Of Stock, Images) get a column only when
+   at least one supplied row actually carries that value. Runs before the
+   sheet is read so syncProducts can merge those fields into existing rows. */
+function ensureSeedPayloadExtraColumns_(sheet, rows) {
+  var needType = false;
+  var needBadge = false;
+  var needStock = false;
+  var needOut = false;
+  var needImages = false;
+  for (var i = 0; i < rows.length; i++) {
+    var row = rows[i];
+    if (!row || typeof row !== "object") continue;
+    if (!needType && String(pick_(row, PRODUCT_TYPE_ALIASES_, "")).trim()) needType = true;
+    if (!needBadge && String(pick_(row, ["badge", "Badge", "tag", "Tag"], "")).trim()) needBadge = true;
+    var stock = pick_(row, PRODUCT_STOCK_ALIASES_, "");
+    if (!needStock && stock !== "" && stock !== null && stock !== undefined) needStock = true;
+    var out = parseOutOfStockFlag_(row);
+    if (!needOut && out.ok && out.value === true) needOut = true;
+    if (!needImages) {
+      var imgs = pick_(row, ["images", "Images", "gallery", "Gallery"], null);
+      if (Array.isArray(imgs) && imgs.length) needImages = true;
+      else if (!Array.isArray(imgs) && typeof imgs === "string" && imgs.trim()) needImages = true;
+      else if (String(pick_(row, ["image", "Image", "imageUrl", "Image URL"], "")).trim()) needImages = true;
+    }
+    if (needType && needBadge && needStock && needOut && needImages) break;
+  }
+  if (needType) ensureProductColumn_(sheet, "Type");
+  if (needBadge) ensureProductColumn_(sheet, "Badge");
+  if (needStock) ensureProductColumn_(sheet, "Stock");
+  if (needOut) ensureProductColumn_(sheet, "Out Of Stock");
+  if (needImages) ensureProductColumn_(sheet, "Images");
+}
+
+function productIdColumnIndexForHeaders_(head) {
+  var names = [
+    "Product ID", "ID", "id", "product_id", "ProductID", "productId",
+    "SKU", "sku", "product_sku", "Product SKU", "itemId", "Item ID",
+  ];
+  for (var n = 0; n < names.length; n++) {
+    var exact = head.indexOf(names[n]);
+    if (exact !== -1) return exact;
+  }
+  var wanted = [];
+  for (var w = 0; w < names.length; w++) wanted.push(normalizeKey_(names[w]));
+  for (var c = 0; c < head.length; c++) {
+    if (wanted.indexOf(normalizeKey_(head[c])) !== -1) return c;
+  }
+  return -1;
+}
+
+function mergedExistingProductValues_(head, existingValues, product) {
+  var out = existingValues.slice();
+  for (var c = 0; c < head.length; c++) {
+    var next = canonicalValueForHeader_(product, head[c]);
+    /* canonicalValueForHeader_ returns undefined for Date Added when the
+       payload does not carry one; keep the already-persisted timestamp. */
+    if (next === undefined) continue;
+    out[c] = safeSheetValue_(next);
+  }
+  return out;
+}
+
 /* Explicit admin-only catalogue restore helpers. Never invoked automatically:
    seedProducts adds missing verified rows only (existing rows untouched);
    syncProducts upserts verified rows (updates existing, adds missing). Both
    validate every row through validateProductRecord_ and never write fake,
-   dummy or unverified products. */
+   dummy or unverified products.
+
+   Batched read + single Range.setValues write: the earlier per-row
+   appendRow/flush loop exceeded the Apps Script execution ceiling halfway
+   through the 50-product catalogue (and every relay call's 20s upstream
+   timeout), leaving a partial sheet and no revision bump. */
 function seedOrSyncProducts_(payload, mode) {
   return withLock_(function () {
     payload = payload && typeof payload === "object" ? payload : {};
@@ -4044,6 +4111,27 @@ function seedOrSyncProducts_(payload, mode) {
       throw new Error(actionName + " requires at least one product row.");
     }
     var sheet = ensureProductsSheet_();
+    ensureSeedPayloadExtraColumns_(sheet, rows);
+    var head = headers_(sheet);
+    if (!head.length) {
+      ensureProductHeaders_(sheet);
+      head = headers_(sheet);
+    }
+    var idCol = productIdColumnIndexForHeaders_(head);
+    var lastRow = sheet.getLastRow();
+    var existingData = lastRow >= 2 ? sheet.getRange(2, 1, lastRow - 1, head.length).getValues() : [];
+    var existingIndex = {};
+    if (idCol !== -1) {
+      for (var r = 0; r < existingData.length; r++) {
+        var existingKey = normalizeId_(existingData[r][idCol]);
+        if (existingKey && existingIndex[existingKey] === undefined) existingIndex[existingKey] = r;
+      }
+    }
+    var workingRows = existingData.slice();
+    var workingKeys = {};
+    for (var k in existingIndex) {
+      if (Object.prototype.hasOwnProperty.call(existingIndex, k)) workingKeys[k] = true;
+    }
     var added = [];
     var updated = [];
     var skippedExisting = [];
@@ -4057,49 +4145,66 @@ function seedOrSyncProducts_(payload, mode) {
       deletedSet[tombstoneList[t].normalizedId] = true;
       deletedIds.push(tombstoneList[t].recordId);
     }
-    withBatchedRevision_(function () {
-      for (var i = 0; i < rows.length; i++) {
-        var row = rows[i];
-        var ref = resolveProductRef_(row);
-        if (!ref) {
-          rejected.push({
-            index: i,
-            id: row && typeof row === "object" ? extractProductId_(row).rawId || "" : "",
-            reason: "product is not in the verified catalogue",
-          });
-          continue;
-        }
-        var canonicalId = String(ref.id);
-        /* Tombstoned products are never resurrected by seed/sync; restore
-           them explicitly from Storage Vault instead. */
-        if (deletedSet[normalizeId_(canonicalId)]) {
-          skippedTombstoned.push(canonicalId);
-          continue;
-        }
-        var checked = validateProductRecord_(row, ref);
-        if (!checked.ok) {
-          rejected.push({
-            index: i,
-            id: canonicalId,
-            reason: checked.error,
-          });
-          continue;
-        }
-        var canonical = checked.product;
-        var existingRow = findProductRow_(sheet, canonical.id);
-        if (existingRow) {
-          if (mode === "seed") {
-            skippedExisting.push(canonicalId);
-            continue;
-          }
-          updateProductUnlocked_(canonical, true);
-          updated.push(canonicalId);
-        } else {
-          addProductUnlocked_(canonical, true);
-          added.push(canonicalId);
-        }
+    for (var i = 0; i < rows.length; i++) {
+      var row = rows[i];
+      var ref = resolveProductRef_(row);
+      if (!ref) {
+        rejected.push({
+          index: i,
+          id: row && typeof row === "object" ? extractProductId_(row).rawId || "" : "",
+          reason: "product is not in the verified catalogue",
+        });
+        continue;
       }
-    });
+      var canonicalId = String(ref.id);
+      /* Tombstoned products are never resurrected by seed/sync; restore
+         them explicitly from Storage Vault instead. */
+      if (deletedSet[normalizeId_(canonicalId)]) {
+        skippedTombstoned.push(canonicalId);
+        continue;
+      }
+      var checked = validateProductRecord_(row, ref);
+      if (!checked.ok) {
+        rejected.push({
+          index: i,
+          id: canonicalId,
+          reason: checked.error,
+        });
+        continue;
+      }
+      var canonical = checked.product;
+      var key = normalizeId_(canonicalId);
+      if (workingKeys[key]) {
+        if (mode === "seed") {
+          skippedExisting.push(canonicalId);
+          continue;
+        }
+        workingRows[existingIndex[key]] = mergedExistingProductValues_(
+          head,
+          workingRows[existingIndex[key]],
+          canonical
+        );
+        updated.push(canonicalId);
+      } else {
+        var newRow = productRowValuesForHeaders_(canonical, head);
+        existingIndex[key] = workingRows.length;
+        workingKeys[key] = true;
+        workingRows.push(newRow);
+        added.push(canonicalId);
+      }
+    }
+    if (added.length || updated.length) {
+      if (updated.length) {
+        sheet.getRange(2, 1, workingRows.length, head.length).setValues(workingRows);
+      } else {
+        var firstNewRow = existingData.length + 2;
+        sheet
+          .getRange(firstNewRow, 1, added.length, head.length)
+          .setValues(workingRows.slice(existingData.length));
+      }
+      SpreadsheetApp.flush();
+      bumpRevision_();
+    }
     var result = {
       ok: true,
       mode: mode === "sync" ? "sync" : "seed",
