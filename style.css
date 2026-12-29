@@ -3188,11 +3188,12 @@ box-shadow: -28px 0 70px -30px rgba(26, 26, 26, 0.4);
 
 .new-in-card__title {
   margin: 0;
-  font-family: 'Cinzel', 'Cormorant Garamond', Georgia, serif;
-  font-size: 1.02rem;
-  font-weight: 600;
+  font-family: var(--font-serif);
+  font-size: 1.3rem;
+  font-weight: 500;
   letter-spacing: 0.5px;
-  color: #1A1815;
+  line-height: 1.2;
+  color: #1C1C1C;
 }
 
 .new-in-card__desc {
@@ -3207,18 +3208,27 @@ box-shadow: -28px 0 70px -30px rgba(26, 26, 26, 0.4);
   align-items: center;
   gap: 8px;
   margin: 0.35rem 0 0;
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.6;
+  color: #B88E2F;
 }
 
 .new-in-card__was {
+  margin-right: 0.6rem;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  color: var(--color-muted);
   text-decoration: line-through;
-  color: #888275;
-  font-size: 0.88rem;
+  text-decoration-color: rgba(26, 26, 26, 0.45);
 }
 
 .new-in-card__now {
-  color: var(--color-gold-dark);
-  font-weight: 600;
-  font-size: 1rem;
+  color: inherit;
+  font-weight: inherit;
+  font-size: inherit;
 }
 
 .new-in-card__stock {
