@@ -1319,8 +1319,16 @@
     updateOrderPayment: (orderId, paymentStatus) =>
       gasRequest("updateOrderPaymentStatus", { orderId, paymentStatus }, true),
 
-    addProduct: (product) => gasRequest("addProduct", { product }, true),
-    updateProduct: (product) => gasRequest("updateProduct", { product }, true),
+    addProduct: (product, snapshot) => {
+      const body = { product };
+      if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
+      return gasRequest("addProduct", body, true);
+    },
+    updateProduct: (product, snapshot) => {
+      const body = { product };
+      if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
+      return gasRequest("updateProduct", body, true);
+    },
     updateStock: (id, stock) => gasRequest("updateStock", { id, stock }, true),
 
     /* Explicit admin-only catalogue seed/sync helpers. With no argument the
@@ -1340,11 +1348,13 @@
        product with id" reply means the row is already gone (double-click,
        retried request, or an add that never reached Sheets), so it is
        treated as success and the local wipe stands. */
-    deleteProduct: async (productId) => {
+    deleteProduct: async (productId, snapshot) => {
       const id = String(productId === undefined || productId === null ? "" : productId).trim();
       if (!id) throw new Error("deleteProduct needs an id.");
+      const body = { id: id };
+      if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
       try {
-        return await gasRequest("deleteProduct", { id: id }, true);
+        return await gasRequest("deleteProduct", body, true);
       } catch (error) {
         if (/No product with id/i.test(String((error && error.message) || error || ""))) {
           return { ok: true, alreadyGone: true, deletedId: id };
@@ -1370,7 +1380,11 @@
       gasRequest("restoreProductBackup", { snapshotId }, true),
     /* Direct restore: atomically upserts the verified product payload into the
        live Products sheet and clears its tombstone. */
-    restoreProduct: (product) => gasRequest("restoreProduct", { product }, true),
+    restoreProduct: (product, snapshot) => {
+      const body = { product };
+      if (snapshot && typeof snapshot === "object") body.snapshot = snapshot;
+      return gasRequest("restoreProduct", body, true);
+    },
   };
 
   /* Assigned before the catalogue store below, which captures this reference
@@ -1498,15 +1512,18 @@
 
   /* A full-resolution phone photo is several megabytes of Base64 and would
      fill localStorage on its own. Every upload is therefore redrawn onto a
-     canvas and encoded as HD WebP, aiming for the 50KB-80KB sweet spot that
-     keeps jewellery edges crisp without inflating the catalogue payload. */
+     canvas and encoded as HD WebP/JPEG, aiming for a ~30KB raw ceiling
+     (~41k characters as a data URL) so an upload always fits a Google Sheets
+     cell directly even if Drive image hosting is temporarily unavailable.
+     Quality/resolution shrink gradually until that ceiling is met. */
   var MAX_IMAGE_EDGE = 1200;
   var ULTRA_LIGHT_IMAGE_EDGE = 640;
   var IMAGE_QUALITY = 0.8;
-  var IMAGE_TARGET_MIN_BYTES = 50 * 1024;
-  var IMAGE_TARGET_MAX_BYTES = 80 * 1024;
-  var IMAGE_MIN_QUALITY = 0.6;
-  var IMAGE_ULTRA_QUALITY = 0.45;
+  var IMAGE_TARGET_MIN_BYTES = 18 * 1024;
+  var IMAGE_TARGET_MAX_BYTES = 30 * 1024;
+  var IMAGE_DATA_URL_SAFE_CHARS = 42100;
+  var IMAGE_MIN_QUALITY = 0.45;
+  var IMAGE_ULTRA_QUALITY = 0.35;
 
   /* Legacy export retained for callers that still read maxBytes. Storage is
      now chunked, so there is no single-string ceiling to enforce. */
@@ -3681,22 +3698,6 @@
     /\b(test|testing|tester|dummy|placeholder|asdf|untitled|lorem ipsum)\b/i;
   var DUMMY_FLAG_KEY_PATTERN = /^(isTest|isTester|isDummy|isPlaceholder|isSample|isDemo|isExample)$/;
 
-  /* Legacy apparel/gift rows from an unrelated catalogue that once leaked in
-     from stale browser storage. The boutique's verified inventory is fine
-     jewellery only (earrings, rings, necklaces, bracelets, watches), so these
-     off-catalogue shapes are quarantined wherever they surface. */
-  var DUMMY_LEGACY_OFF_CATALOGUE_PATTERN =
-    /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|prayer(?:\s+dress(?:es)?)?|lace\s+cuff(?:\s+prayer)?|frocks?|kids?\s*(?:frock|dress(?:es)?|set|co[-\s]?ord|cap)?|girls?'?\s*(?:frock|dress(?:es)?|set|cap)?|wom[ae]n'?s?\s*(?:lace|dress(?:es)?|frock|set|cap)|thobe|abaya|saree|hijab|burqa|niqab|moja(?:\s*caps?)?|caps?|dress(?:es)?|apparel|clothing|garments?)\b/i;
-  /* Explicit jewellery forms override an otherwise legacy-looking word in a
-     title/category, so a real admin creation such as "Kaftan rings" publishes
-     while stale "Kaftan" / "Prayer Dress" rows stay quarantined. */
-  var DUMMY_LEGACY_JEWELLERY_PATTERN =
-    /\b(rings?|earrings?|necklaces?|bracelets?|bangles?|watch(?:es)?|pendants?|chains?|hoops?|studs?|anklets?|brooch(?:es)?|charms?|jewell?ery)\b/i;
-  var isLegacyOffCatalogueText = function (value) {
-    var text = String(value || "");
-    if (!DUMMY_LEGACY_OFF_CATALOGUE_PATTERN.test(text)) return false;
-    return !DUMMY_LEGACY_JEWELLERY_PATTERN.test(text);
-  };
   /* Short initials that appeared as junk placeholder rows in old caches.
      These are always quarantined — even when the stale row borrowed a real
      product photo or description — so GL/CS/TL/EI/WL can never paint an
@@ -3746,13 +3747,6 @@
     var title = String(product.title || product.name || "").trim();
     if (!title) return null;
     var titleKey = normalizeTitle(title);
-    var legacyTypeContext = [
-      String(product.type || ""),
-      String(product.category || ""),
-    ].join(" ");
-    if (isLegacyOffCatalogueText(title) || isLegacyOffCatalogueText(legacyTypeContext)) {
-      return "legacy non-catalogue item: " + title;
-    }
     if (titleKey && DUMMY_EXACT_TITLES[titleKey]) {
       return "known junk test entry: " + title;
     }
@@ -4851,8 +4845,37 @@
     return clone;
   };
 
-  /* Append-only local backup snapshot. Throws if the snapshot cannot be
-     persisted at all, so a mutation never proceeds without a backup. */
+  /* Full snapshots live in memory for the whole session even if localStorage
+     is full. The sync queue can therefore always send the complete image to
+     the server, while the local Storage Vault keeps a compact metadata copy. */
+  var transientBackupSnapshots = {};
+  var transientBackupOrder = [];
+
+  var rememberTransientBackup = function (snapshot) {
+    var id = String((snapshot && snapshot.snapshotId) || "").trim();
+    if (!id) return;
+    if (!Object.prototype.hasOwnProperty.call(transientBackupSnapshots, id)) {
+      transientBackupOrder.push(id);
+    }
+    transientBackupSnapshots[id] = cloneProductForBackup(snapshot);
+  };
+
+  var mergeSnapshotWithTransient = function (snapshot) {
+    if (!snapshot) return snapshot;
+    var id = String(snapshot.snapshotId || "").trim();
+    var full = id ? transientBackupSnapshots[id] : null;
+    if (!full) return snapshot;
+    var merged = Object.assign({}, snapshot, {
+      product: cloneProductForBackup(full.product),
+      imagesOmitted: false,
+    });
+    return merged;
+  };
+
+  /* Append-only local backup snapshot. Never throws for quota/storage
+     pressure: the mutation must still publish, and the complete snapshot is
+     retained in memory while the server Product Backups tab receives the
+     authoritative copy during live sync. */
   var recordLocalBackupSnapshot = function (product, action, meta) {
     if (!product || typeof product !== "object" || Array.isArray(product)) {
       throw new Error("Cannot back up an empty product record.");
@@ -4870,25 +4893,49 @@
       },
       meta && typeof meta === "object" ? meta : {}
     );
+    snapshot.snapshotId = String(snapshot.snapshotId || makeSnapshotId());
+    rememberTransientBackup(snapshot);
     var vault = readBackupVault();
-    vault.push(snapshot);
     try {
+      vault.push(cloneProductForBackup(snapshot));
       localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(vault));
       return snapshot;
     } catch (quotaError) {
       /* Quota fallback: keep the immutable snapshot metadata/fields, drop
-         oversized Base64 photos (they remain in the active store and
-         IndexedDB). Never prune or overwrite existing snapshots. */
+         oversized Base64 photos from the local copy only. The full copy is
+         already in transientBackupSnapshots for sync + restore this session. */
+      var stored = cloneProductForBackup(snapshot);
+      stored.product = stripDataUrlsFromProduct(stored.product);
+      stored.imagesOmitted = true;
       try {
-        snapshot.product = stripDataUrlsFromProduct(snapshot.product);
-        snapshot.imagesOmitted = true;
-        vault[vault.length - 1] = snapshot;
+        vault[vault.length - 1] = stored;
         localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(vault));
-        return snapshot;
+        return stored;
       } catch (retryError) {
-        throw new Error(
-          "Could not record the backup snapshot in Storage Vault; the change was not applied."
-        );
+        try {
+          stored.metadataOnly = true;
+          var p = stored.product || {};
+          stored.product = {
+            id: p.id,
+            title: p.title,
+            price: p.price,
+            category: p.category,
+            type: p.type,
+            image: "",
+            images: [],
+            description: "",
+            badge: "",
+            stock: p.stock,
+            outOfStock: p.outOfStock,
+            dateAdded: p.dateAdded,
+          };
+          vault[vault.length - 1] = stored;
+          localStorage.setItem(BACKUP_VAULT_STORAGE_KEY, JSON.stringify(vault));
+        } catch (finalError) {
+          /* localStorage is completely unavailable; the in-memory snapshot
+             still reaches the server Product Backups tab on live sync. */
+        }
+        return stored;
       }
     }
   };
@@ -4898,13 +4945,30 @@
     if (!key) return null;
     var vault = readBackupVault();
     for (var i = vault.length - 1; i >= 0; i--) {
-      if (String(vault[i].snapshotId) === key) return vault[i];
+      if (String(vault[i].snapshotId) === key) return mergeSnapshotWithTransient(vault[i]);
     }
-    return null;
+    var transient = transientBackupSnapshots[key];
+    return transient ? cloneProductForBackup(transient) : null;
   };
 
   var listBackupSnapshots = function () {
-    return readBackupVault().slice().reverse();
+    var vault = readBackupVault();
+    var seen = {};
+    var combined = [];
+    vault.forEach(function (entry) {
+      var id = String((entry && entry.snapshotId) || "").trim();
+      if (!id || seen[id]) return;
+      seen[id] = true;
+      combined.push(mergeSnapshotWithTransient(entry));
+    });
+    transientBackupOrder.forEach(function (id) {
+      if (!id || seen[id]) return;
+      var full = transientBackupSnapshots[id];
+      if (!full) return;
+      seen[id] = true;
+      combined.push(cloneProductForBackup(full));
+    });
+    return combined.reverse();
   };
 
   var writeSyncQueue = function (queue) {
@@ -4969,28 +5033,20 @@
     return findProductRecord(key);
   };
 
-  var SHEETS_SAFE_CELL_LIMIT = 45000;
-  var sheetsSafeCell = function (value) {
-    var text = String(value === null || value === undefined ? "" : value);
-    return text.length > SHEETS_SAFE_CELL_LIMIT ? "" : text;
-  };
-
   var buildServerProductPayload = function (product) {
-    var safeImage = sheetsSafeCell(product.image || "");
-    var safeImages = (Array.isArray(product.images) ? product.images : [])
-      .map(sheetsSafeCell)
-      .filter(function (src) {
-        return src !== "";
-      });
-    if (safeImage && safeImages.indexOf(safeImage) === -1) safeImages.unshift(safeImage);
+    var primary = sanitizeImage(product && product.image ? product.image : "");
+    var gallery = sanitizeImages(product && product.images ? product.images : []);
+    if (primary && gallery.indexOf(primary) === -1) gallery.unshift(primary);
+    if (!primary) primary = gallery[0] || "";
+    if (primary && gallery.indexOf(primary) === -1) gallery.unshift(primary);
     return {
       id: String(product.id),
       title: product.title,
       price: product.price,
       category: product.category || "",
       type: product.type || "",
-      image: safeImage,
-      images: safeImages,
+      image: primary,
+      images: gallery,
       description: product.description || "",
       badge: product.badge || "",
       stock: product.stock === undefined ? null : product.stock,
@@ -5039,7 +5095,17 @@
     if ((live.outOfStock === true) !== (payload.outOfStock === true)) mismatches.push("outOfStock");
     if (normalizedCompareText(live.description) !== normalizedCompareText(payload.description)) mismatches.push("description");
     if (normalizedCompareText(live.badge) !== normalizedCompareText(payload.badge)) mismatches.push("badge");
-    if (payload.image && normalizedCompareText(live.image) !== normalizedCompareText(payload.image)) mismatches.push("image");
+    if (payload.image) {
+      var wantedImage = normalizedCompareText(payload.image);
+      var liveImage = normalizedCompareText(live.image);
+      if (!liveImage) {
+        mismatches.push("image");
+      } else if (liveImage !== wantedImage) {
+        var payloadWasDataUrl = /^data:image\//i.test(String(payload.image).trim());
+        var liveIsHostedHttps = /^https:\/\//i.test(String(live.image).trim());
+        if (!(payloadWasDataUrl && liveIsHostedHttps)) mismatches.push("image");
+      }
+    }
     if (mismatches.length) {
       throw new Error(
         "Live server verification mismatch for product #" + product.id + " (" + mismatches.join(", ") + ")."
@@ -5063,37 +5129,156 @@
     }
   };
 
+  var snapshotForServerPayload = function (snapshot, productId) {
+    if (!snapshot || typeof snapshot !== "object") return null;
+    var product =
+      snapshot.product && typeof snapshot.product === "object" && !Array.isArray(snapshot.product)
+        ? cloneProductForBackup(snapshot.product)
+        : null;
+    if (!product) return null;
+    var id = String(snapshot.productId || product.id || productId || "").trim();
+    if (!id) return null;
+    return {
+      snapshotId: String(snapshot.snapshotId || "").trim(),
+      timestamp: snapshot.timestamp || new Date().toISOString(),
+      action: String(snapshot.action || "snapshot"),
+      productId: id,
+      productTitle: String(snapshot.productTitle || product.title || "").trim(),
+      product: product,
+      actor: snapshot.actor || "admin",
+      schemaVersion: snapshot.schemaVersion || BACKUP_SCHEMA_VERSION,
+    };
+  };
+
+  var fallbackServerBackupIfNeeded = async function (backend, snapshotPayload, mutationResponse) {
+    if (!snapshotPayload) return;
+    if (
+      mutationResponse &&
+      typeof mutationResponse === "object" &&
+      (Object.prototype.hasOwnProperty.call(mutationResponse, "backup") ||
+        Object.prototype.hasOwnProperty.call(mutationResponse, "backupError"))
+    ) {
+      return;
+    }
+    if (typeof backend.recordProductBackup !== "function") return;
+    try {
+      await backend.recordProductBackup(snapshotPayload);
+    } catch (backupError) {
+      /* Backup fallback must never mask an already-committed main mutation. */
+    }
+  };
+
+  var adoptVerifiedServerProduct = function (liveProduct, fallbackProduct) {
+    var clean = sanitize(liveProduct);
+    if (!clean || !isUsable(clean)) return null;
+    var key = String(clean.id);
+    var existing = fallbackProduct || findProductForSync(key);
+    if (existing) {
+      if (!clean.image) {
+        var previousImage = sanitizeImage(existing.image);
+        if (previousImage) clean.image = previousImage;
+      }
+      if (!Array.isArray(clean.images) || !clean.images.length) {
+        var previousGallery = sanitizeImages(existing.images);
+        if (clean.image && previousGallery.indexOf(clean.image) === -1) previousGallery.unshift(clean.image);
+        if (previousGallery.length) clean.images = previousGallery;
+      }
+      if (!clean.image && clean.images.length) clean.image = clean.images[0];
+    }
+    var next = readStore();
+    var replaced = false;
+    next.products = next.products.map(function (item) {
+      if (String(item.id) === key) {
+        replaced = true;
+        return clean;
+      }
+      return item;
+    });
+    if (!replaced) next.products.push(clean);
+    commit(next);
+    return clean;
+  };
+
+  var reconcileLiveProducts = function (liveList) {
+    var liveProducts = Array.isArray(liveList) ? liveList : [];
+    if (!liveProducts.length) return { updated: 0, added: 0, skipped: 0 };
+    var pendingIds = {};
+    readSyncQueue().forEach(function (entry) {
+      var id = String(entry && entry.productId !== undefined && entry.productId !== null ? entry.productId : "").trim();
+      if (id) pendingIds[id] = true;
+    });
+    var incomingById = {};
+    var order = [];
+    liveProducts.forEach(function (raw) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+      var id = String(raw.id !== undefined && raw.id !== null ? raw.id : "").trim();
+      if (!id || pendingIds[id] || Object.prototype.hasOwnProperty.call(incomingById, id)) return;
+      var clean = sanitize(raw);
+      if (!clean || !isUsable(clean)) return;
+      incomingById[id] = clean;
+      order.push(id);
+    });
+    if (!order.length) return { updated: 0, added: 0, skipped: 0 };
+    var next = readStore();
+    var changed = false;
+    var updatedCount = 0;
+    var addedCount = 0;
+    var known = {};
+    next.products = next.products.map(function (item) {
+      var id = String(item && item.id !== undefined && item.id !== null ? item.id : "").trim();
+      if (!id) return item;
+      known[id] = true;
+      if (!Object.prototype.hasOwnProperty.call(incomingById, id)) return item;
+      var incoming = incomingById[id];
+      var merged = Object.assign({}, item, incoming);
+      if (!incoming.image && !(Array.isArray(incoming.images) && incoming.images.length)) {
+        var previousImage = sanitizeImage(item.image);
+        var previousGallery = sanitizeImages(item.images);
+        if (previousImage) merged.image = previousImage;
+        if (previousGallery.length) merged.images = previousGallery;
+      }
+      var cleanMerged = sanitize(merged);
+      if (!cleanMerged || !isUsable(cleanMerged)) return item;
+      if (JSON.stringify(cleanMerged) !== JSON.stringify(sanitize(item))) {
+        changed = true;
+        updatedCount++;
+        return cleanMerged;
+      }
+      return item;
+    });
+    order.forEach(function (id) {
+      if (known[id]) return;
+      if (typeof isAdminProductId === "function" && !isAdminProductId(id)) return;
+      next.products.push(sanitize(incomingById[id]));
+      changed = true;
+      addedCount++;
+    });
+    if (changed) commit(next);
+    return { updated: updatedCount, added: addedCount, skipped: 0 };
+  };
+
   var syncEntryToServer = async function (entry) {
     var backend = requireLiveBackend();
     var productId = String(entry.productId || "").trim();
     if (!productId) throw new Error("Sync queue entry has no product id.");
+    var action = String(entry.action || "").trim().toLowerCase();
     var snapshot = entry.snapshotId ? findBackupSnapshot(entry.snapshotId) : null;
     if (!snapshot) {
       var fallbackProduct = findProductForSync(productId);
       if (fallbackProduct) {
-        snapshot = recordLocalBackupSnapshot(fallbackProduct, entry.action || "snapshot", {
+        snapshot = recordLocalBackupSnapshot(fallbackProduct, action || "snapshot", {
           source: "sync-recovery",
         });
         entry.snapshotId = snapshot.snapshotId;
       }
     }
-    if (snapshot && typeof backend.recordProductBackup === "function") {
-      await backend.recordProductBackup({
-        snapshotId: snapshot.snapshotId,
-        timestamp: snapshot.timestamp,
-        action: snapshot.action,
-        productId: snapshot.productId || productId,
-        productTitle: snapshot.productTitle || "",
-        product: snapshot.product || {},
-        actor: snapshot.actor || "admin",
-        schemaVersion: snapshot.schemaVersion || BACKUP_SCHEMA_VERSION,
-      });
-    }
-    if (entry.action === "remove") {
+    var snapshotPayload = snapshotForServerPayload(snapshot, productId);
+    if (action === "remove") {
       if (typeof backend.deleteProduct !== "function") {
         throw new Error("Live server does not support deleteProduct.");
       }
-      await backend.deleteProduct(productId);
+      var deleteResponse = await backend.deleteProduct(productId, snapshotPayload);
+      await fallbackServerBackupIfNeeded(backend, snapshotPayload, deleteResponse);
       await verifyLiveProductAbsent(productId);
       return { removed: true, productId: productId };
     }
@@ -5104,32 +5289,37 @@
       return { skipped: true, productId: productId };
     }
     var payload = buildServerProductPayload(current);
-    if (entry.action === "restore") {
+    if (action === "restore") {
       /* Restore is its own admin mutation: it atomically re-upserts the live
          Products row and clears that id's server tombstone. It must never
          fall back to addProduct/updateProduct (those reject tombstoned ids). */
       if (typeof backend.restoreProduct !== "function") {
         throw new Error("Live server does not support restoreProduct.");
       }
-      await backend.restoreProduct(payload);
+      var restoreResponse = await backend.restoreProduct(payload, snapshotPayload);
+      await fallbackServerBackupIfNeeded(backend, snapshotPayload, restoreResponse);
       var restoredLive = await verifyLiveProductMatches(current, payload);
+      adoptVerifiedServerProduct(restoredLive, current);
       return { product: restoredLive, productId: productId };
     }
-    if (entry.action === "add") {
+    var mutationResponse = null;
+    if (action === "add") {
       if (typeof backend.addProduct !== "function") throw new Error("Live server does not support addProduct.");
-      await backend.addProduct(payload);
+      mutationResponse = await backend.addProduct(payload, snapshotPayload);
     } else {
       if (typeof backend.updateProduct !== "function") throw new Error("Live server does not support updateProduct.");
       try {
-        await backend.updateProduct(payload);
+        mutationResponse = await backend.updateProduct(payload, snapshotPayload);
       } catch (updateError) {
         var message = String((updateError && updateError.message) || updateError || "");
         if (!/No product with id/i.test(message)) throw updateError;
         if (typeof backend.addProduct !== "function") throw updateError;
-        await backend.addProduct(payload);
+        mutationResponse = await backend.addProduct(payload, snapshotPayload);
       }
     }
+    await fallbackServerBackupIfNeeded(backend, snapshotPayload, mutationResponse);
     var live = await verifyLiveProductMatches(current, payload);
+    adoptVerifiedServerProduct(live, current);
     return { product: live, productId: productId };
   };
 
@@ -5961,6 +6151,8 @@
       return reconcilePendingCatalogue();
     },
     applyServerTombstones: applyServerTombstones,
+    adoptServerProduct: adoptVerifiedServerProduct,
+    reconcileLiveProducts: reconcileLiveProducts,
     mutationGeneration: function () {
       return catalogueMutationGeneration;
     },
@@ -6052,6 +6244,7 @@
     imageUltraQuality: IMAGE_ULTRA_QUALITY,
     imageTargetMinBytes: IMAGE_TARGET_MIN_BYTES,
     imageTargetMaxBytes: IMAGE_TARGET_MAX_BYTES,
+    imageDataUrlSafeChars: IMAGE_DATA_URL_SAFE_CHARS,
     maxBytes: MAX_UPLOAD_BYTES,
     priceBucketFor: priceBucketFor,
     resolve: resolve,
@@ -6118,6 +6311,8 @@
     pendingSync: function () { return store.pendingSync(); },
     syncNow: function () { return store.syncNow(); },
     applyServerTombstones: function (meta) { return store.applyServerTombstones(meta); },
+    adoptServerProduct: function (product, fallback) { return store.adoptServerProduct(product, fallback); },
+    reconcileLiveProducts: function (list) { return store.reconcileLiveProducts(list); },
     mutationGeneration: function () { return store.mutationGeneration(); },
     verifyLiveProduct: function (id) { return store.verifyLiveProduct(id); },
     buildServerProductPayload: buildServerProductPayload,
@@ -7105,9 +7300,20 @@
         cell.className = "lurei-angle__thumb";
 
         var img = document.createElement("img");
-        img.src = src;
         img.alt = "";
         img.decoding = "async";
+        img.addEventListener(
+          "error",
+          function () {
+            try {
+              img.removeAttribute("src");
+            } catch (error) {}
+            img.hidden = true;
+            cell.classList.add("lurei-angle__thumb--missing");
+          },
+          { once: true }
+        );
+        img.src = src;
         cell.appendChild(img);
 
         if (index === 0) {
@@ -7974,10 +8180,13 @@
     }
   };
 
-  /* Starts at the requested 1200px / 0.80 HD WebP setting. If that lands
-     above the 80KB target, quality is eased down to 0.60 before the bounding
-     box shrinks; the smallest attempt is kept so a photo that cannot reach the
-     target still returns the best encoding rather than failing the upload. */
+  /* Starts at the requested 1200px / 0.80 HD WebP setting. Quality is eased
+     down to 0.45 before the bounding box shrinks; further edge/quality steps
+     (including an ultra-light safety pass) guarantee the returned data URL
+     always fits IMAGE_DATA_URL_SAFE_CHARS so it can never be truncated by a
+     Google Sheets cell or rejected by the live backend. If no attempt can fit
+     the cap, returns null and the caller surfaces an explicit error instead of
+     silently dropping or truncating the photo. */
   var compressImageToTarget = function (image) {
     var maxEdge = Number(catalogue.maxImageEdge) || MAX_IMAGE_EDGE;
     var targetBytes = Number(catalogue.imageTargetMaxBytes) || IMAGE_TARGET_MAX_BYTES;
@@ -7985,35 +8194,81 @@
     var minQuality = Number(catalogue.imageMinQuality) || IMAGE_MIN_QUALITY;
     var ultraEdge = Number(catalogue.ultraLightImageEdge) || ULTRA_LIGHT_IMAGE_EDGE;
     var ultraQuality = Number(catalogue.imageUltraQuality) || IMAGE_ULTRA_QUALITY;
+    var safeChars = IMAGE_DATA_URL_SAFE_CHARS;
     var edge = maxEdge;
     var quality = startQuality;
-    var best = null;
     var attempts = 0;
+    var bestSafe = null;
+    var bestOverall = null;
 
-    while (attempts < 16) {
+    var isUsableAttempt = function (attempt) {
+      return !!(
+        attempt &&
+        typeof attempt.dataUrl === "string" &&
+        attempt.dataUrl.indexOf("data:image/") === 0 &&
+        attempt.bytes > 0
+      );
+    };
+    var fits = function (attempt) {
+      return isUsableAttempt(attempt) && attempt.dataUrl.length <= safeChars;
+    };
+    var consider = function (attempt) {
+      if (!isUsableAttempt(attempt)) return;
+      if (!bestOverall || attempt.bytes < bestOverall.bytes) bestOverall = attempt;
+      if (fits(attempt) && !bestSafe) bestSafe = attempt;
+    };
+
+    while (attempts < 24) {
       attempts++;
-      var attempt = encodeCanvasAt(image, edge, quality);
-      if (!best || attempt.bytes < best.bytes) best = attempt;
-      if (attempt.bytes <= targetBytes) return attempt.dataUrl;
+      var attempt = null;
+      try {
+        attempt = encodeCanvasAt(image, edge, quality);
+      } catch (encodeError) {
+        attempt = null;
+      }
+      consider(attempt);
+      if (fits(attempt) && attempt.bytes <= targetBytes) return attempt.dataUrl;
 
       if (quality > minQuality + 0.001) {
         quality = Math.max(minQuality, Math.round((quality - 0.05) * 100) / 100);
-      } else if (edge > 720) {
-        edge = Math.max(720, Math.round(edge * 0.88));
+      } else if (edge > ultraEdge) {
+        edge = Math.max(ultraEdge, Math.round(edge * 0.82));
         quality = startQuality;
+      } else if (edge > 240) {
+        edge = Math.max(240, Math.round(edge * 0.8));
+        quality = Math.max(0.4, minQuality);
       } else {
         break;
       }
     }
 
-    /* Emergency ultra-light pass for unusually dense or unexpectedly large
-       source photos. It only runs when the HD pass could not meet the cap. */
-    try {
-      var ultra = encodeCanvasAt(image, Math.min(edge, ultraEdge), ultraQuality);
-      if (!best || ultra.bytes < best.bytes) best = ultra;
-    } catch (error) {}
+    if (bestSafe) return bestSafe.dataUrl;
 
-    return best ? best.dataUrl : null;
+    /* Emergency ultra-light passes for unusually dense or unexpectedly large
+       source photos. Every attempt is still checked against the safe cap. */
+    var fallbackEdges = [
+      Math.min(edge, ultraEdge),
+      480,
+      360,
+      280,
+      220,
+      160,
+      120,
+    ];
+    var fallbackQualities = [ultraQuality, 0.3, 0.25, 0.2, 0.15, 0.1];
+    for (var e = 0; e < fallbackEdges.length; e++) {
+      var fallbackEdge = fallbackEdges[e];
+      if (!fallbackEdge || fallbackEdge < 1) continue;
+      for (var q = 0; q < fallbackQualities.length; q++) {
+        try {
+          var ultra = encodeCanvasAt(image, fallbackEdge, fallbackQualities[q]);
+          consider(ultra);
+          if (fits(ultra)) return ultra.dataUrl;
+        } catch (fallbackEncodeError) {}
+      }
+    }
+
+    return bestSafe ? bestSafe.dataUrl : null;
   };
 
   var loadImageFile = function (file) {
@@ -8084,20 +8339,36 @@
     return loadImageFile(file).then(function (image) {
       try {
         var dataUrl = compressImageToTarget(image);
-        if (dataUrl) return dataUrl;
+        if (
+          dataUrl &&
+          dataUrl.indexOf("data:image/") === 0 &&
+          dataUrl.length <= IMAGE_DATA_URL_SAFE_CHARS
+        ) {
+          return dataUrl;
+        }
       } catch (error) {}
 
       /* Last-resort path when memory pressure prevents the normal canvas
-         pipeline from completing. */
+         pipeline from completing. It still obeys the safe cap strictly — an
+         oversized data URL is never returned to be truncated later. */
       try {
-        return encodeCanvasAt(
+        var fallback = encodeCanvasAt(
           image,
-          Number(catalogue.ultraLightImageEdge) || ULTRA_LIGHT_IMAGE_EDGE,
-          Number(catalogue.imageUltraQuality) || IMAGE_ULTRA_QUALITY
-        ).dataUrl;
-      } catch (fallbackError) {
-        throw new Error("That image could not be prepared for the storefront.");
-      }
+          Math.min(Number(catalogue.ultraLightImageEdge) || ULTRA_LIGHT_IMAGE_EDGE, 360),
+          Math.min(Number(catalogue.imageUltraQuality) || IMAGE_ULTRA_QUALITY, 0.25)
+        );
+        if (
+          fallback &&
+          fallback.dataUrl &&
+          fallback.dataUrl.indexOf("data:image/") === 0 &&
+          fallback.dataUrl.length <= IMAGE_DATA_URL_SAFE_CHARS
+        ) {
+          return fallback.dataUrl;
+        }
+      } catch (fallbackError) {}
+      throw new Error(
+        "That image could not be compressed within the safe storefront size limit. Try a smaller or simpler photo."
+      );
     });
   };
 
@@ -9425,14 +9696,46 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     return placeholder;
   };
 
-  /* Single-source image wiring:
-   * every product resolves to exactly one canonical allowlisted file under
-   * assets/products. There are no extension retries, no alternate folder
-   * probes, and no remote or data URLs. A missing file is remembered as dead
-   * for the session and the caller switches straight to its monogram. */
-  const resolvedImages = new Map(); // canonical src -> "" dead
+  /* Shared image wiring:
+   * canonical verified files resolve first, then admin-uploaded data URLs and
+   * safe HTTPS image URLs (including Drive-hosted photos). Every gallery
+   * source is tried in order, dead entries are remembered for the session,
+   * and failed HTTPS photos get one cache-busted retry before the caller falls
+   * back to its monogram. */
+  const resolvedImages = new Map(); // src -> "" dead
 
-  const sanitizeImageSource = (value) => resolveCanonicalImage(value);
+  const sanitizeImageSource = (value) => {
+    if (typeof value !== "string") return "";
+    const canonical = resolveCanonicalImage(value);
+    if (canonical) return canonical;
+    const api = window.LureiCatalogue;
+    if (api && typeof api.sanitizeImage === "function") {
+      return api.sanitizeImage(value) || "";
+    }
+    return "";
+  };
+
+  const driveImageFallbacks = (value) => {
+    if (typeof value !== "string") return [];
+    const src = value.trim();
+    if (!src) return [];
+    const out = [];
+    const push = (candidate) => {
+      if (candidate && out.indexOf(candidate) === -1) out.push(candidate);
+    };
+    const idMatch =
+      src.match(/[?&]id=([a-zA-Z0-9_-]+)/) ||
+      src.match(/\/d\/([a-zA-Z0-9_-]+)/) ||
+      src.match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]+)/);
+    const driveId = idMatch ? idMatch[1] : "";
+    if (driveId) {
+      push("https://drive.google.com/thumbnail?id=" + driveId + "&sz=w1600");
+      push("https://lh3.googleusercontent.com/d/" + driveId + "=w1600");
+      push("https://drive.google.com/uc?export=view&id=" + driveId);
+    }
+    push(src);
+    return out;
+  };
 
   /* Primary cover for a product: canonical product.image when valid,
      otherwise its first verified gallery image. */
@@ -9456,47 +9759,126 @@ const stockLabelFor = (count) => `STOCK ${count} LEFT`;
     }
     const sources = [];
     const addSource = (value) => {
-      const src = sanitizeImageSource(value);
-      if (src && sources.indexOf(src) === -1) sources.push(src);
+      const raw = typeof value === "string" ? value.trim() : "";
+      if (!raw) return;
+      const candidates = /^https?:\/\//i.test(raw) ? driveImageFallbacks(raw) : [raw];
+      candidates.forEach((candidate) => {
+        const src = sanitizeImageSource(candidate);
+        if (src && sources.indexOf(src) === -1) sources.push(src);
+      });
     };
     if (product) {
       addSource(product.image);
       if (Array.isArray(product.images)) product.images.forEach(addSource);
+      if (Array.isArray(product.gallery)) product.gallery.forEach(addSource);
+      if (Array.isArray(product.fallbackImages)) product.fallbackImages.forEach(addSource);
+      addSource(product.fallbackImage);
     }
 
-    const src = sources[0] || "";
-    if (!src || resolvedImages.get(src) === "") {
-      if (typeof onExhausted === "function") onExhausted();
-      return;
-    }
+    const liveSources = sources.filter((src) => resolvedImages.get(src) !== "");
+    let stopped = false;
+    let currentAttemptCleanup = null;
 
-    let disposed = false;
-    const removeListeners = () => {
-      img.removeEventListener("load", onLoaded);
-      img.removeEventListener("error", onFailed);
-    };
     const cleanup = () => {
-      disposed = true;
-      removeListeners();
+      stopped = true;
+      if (currentAttemptCleanup) {
+        try {
+          currentAttemptCleanup();
+        } catch {}
+        currentAttemptCleanup = null;
+      }
       if (img.__lureiWireCleanup === cleanup) img.__lureiWireCleanup = null;
     };
     img.__lureiWireCleanup = cleanup;
 
-    const onLoaded = () => {
-      if (disposed) return;
+    const finishExhausted = () => {
+      if (stopped) return;
+      const callback = onExhausted;
       cleanup();
+      try {
+        img.removeAttribute("src");
+      } catch {}
+      if (typeof callback === "function") callback();
     };
 
-    const onFailed = () => {
-      if (disposed) return;
-      cleanup();
-      resolvedImages.set(src, "");
-      if (typeof onExhausted === "function") onExhausted();
+    if (!liveSources.length) {
+      finishExhausted();
+      return;
+    }
+
+    const tryUrl = (src, onFailure) => {
+      if (stopped) return;
+      if (currentAttemptCleanup) {
+        try {
+          currentAttemptCleanup();
+        } catch {}
+        currentAttemptCleanup = null;
+      }
+      let settled = false;
+      const onLoaded = () => {
+        if (settled) return;
+        settled = true;
+        if (currentAttemptCleanup) {
+          try {
+            currentAttemptCleanup();
+          } catch {}
+          currentAttemptCleanup = null;
+        }
+      };
+      const onFailed = () => {
+        if (settled) return;
+        settled = true;
+        if (currentAttemptCleanup) {
+          try {
+            currentAttemptCleanup();
+          } catch {}
+          currentAttemptCleanup = null;
+        }
+        if (!stopped) onFailure();
+      };
+      const cleanupAttempt = () => {
+        img.removeEventListener("load", onLoaded);
+        img.removeEventListener("error", onFailed);
+      };
+      currentAttemptCleanup = cleanupAttempt;
+      img.addEventListener("load", onLoaded, { once: true });
+      img.addEventListener("error", onFailed, { once: true });
+      try {
+        if (/^https?:\/\//i.test(src)) img.referrerPolicy = "no-referrer";
+      } catch (refErr) {}
+      img.src = src;
     };
 
-    img.addEventListener("load", onLoaded, { once: true });
-    img.addEventListener("error", onFailed, { once: true });
-    img.src = src;
+    const trySourceAt = (index) => {
+      if (stopped) return;
+      if (index >= liveSources.length) {
+        finishExhausted();
+        return;
+      }
+      const baseSrc = liveSources[index];
+      if (resolvedImages.get(baseSrc) === "") {
+        trySourceAt(index + 1);
+        return;
+      }
+      const isRetryableHttps = /^https:\/\//i.test(baseSrc);
+      const retrySeparator = baseSrc.indexOf("?") === -1 ? "?" : "&";
+      const retrySrc = baseSrc + retrySeparator + "_lurei_retry=" + Date.now();
+      tryUrl(baseSrc, () => {
+        if (stopped) return;
+        if (isRetryableHttps) {
+          tryUrl(retrySrc, () => {
+            if (stopped) return;
+            resolvedImages.set(baseSrc, "");
+            trySourceAt(index + 1);
+          });
+        } else {
+          resolvedImages.set(baseSrc, "");
+          trySourceAt(index + 1);
+        }
+      });
+    };
+
+    trySourceAt(0);
   };
 
   const buildCard = (product, index) => {
@@ -12564,9 +12946,28 @@ Thank you!`;
         merged.push(product);
       } else {
         const current = merged[index] || {};
-        const next = cleanCatalogueRow(
-          Object.assign({}, current, product, { id: current.id })
-        );
+        const api = window.LureiCatalogue;
+        const row = Object.assign({}, current, product, { id: current.id });
+        const sanitizeImageValue =
+          api && typeof api.sanitizeImage === "function"
+            ? (value) => api.sanitizeImage(value) || ""
+            : () => "";
+        const sanitizeGalleryValue =
+          api && typeof api.sanitizeImages === "function"
+            ? (value) => api.sanitizeImages(value) || []
+            : () => [];
+        const incomingImage = sanitizeImageValue(product.image);
+        const incomingGallery = sanitizeGalleryValue(product.images);
+        if (!incomingImage && !incomingGallery.length) {
+          const cachedImage = sanitizeImageValue(current.image);
+          const cachedGallery = sanitizeGalleryValue(current.images);
+          if (cachedImage) row.image = cachedImage;
+          else if (cachedGallery.length) row.image = cachedGallery[0];
+          if (cachedGallery.length) row.images = cachedGallery;
+        } else if (!incomingImage && incomingGallery.length) {
+          row.image = incomingGallery[0];
+        }
+        const next = cleanCatalogueRow(row);
         if (!next) return;
         merged[index] = next;
       }
@@ -12712,10 +13113,23 @@ Thank you!`;
             } catch (dispatchError) {}
             return { ok: true, count: 0, explicitEmpty: true, meta: meta };
           }
-          /* Merge the live Sheet over the current defaults so built-in and
-             recovered pieces are never dropped, purged rows (already filtered
-             by normalizeProducts) never resurrect, and local cached images
-             survive a blank/truncated Sheets image cell. */
+          /* Reconcile live rows over any stale local overrides first so a
+             server-side edit always wins on load (pending mutations in the
+             sync queue are preserved). Then merge the live Sheet over the
+             current defaults so built-in and recovered pieces are never
+             dropped, purged rows (already filtered by normalizeProducts)
+             never resurrect, and local cached images survive a
+             blank/truncated Sheets image cell. */
+          if (catalogueStore && typeof catalogueStore.reconcileLiveProducts === "function") {
+            try {
+              catalogueStore.reconcileLiveProducts(live);
+            } catch (reconcileError) {
+              window.LureiDebug.log(
+                "Live catalogue reconcile skipped:",
+                (reconcileError && reconcileError.message) || String(reconcileError)
+              );
+            }
+          }
           currentDefaults = mergeCatalogueDefaults(currentDefaults, live);
           if (catalogueStore && typeof catalogueStore.setDefaults === "function") {
             /* setDefaults notifies subscribers synchronously, which re-renders

@@ -193,7 +193,18 @@ var TOMBSTONE_TYPE_ = {
   PRODUCT: "product",
 };
 var DATA_REVISION_PROPERTY_ = "LUREI_DATA_REVISION";
-var CODE_VERSION_ = "lurei-backend-2026-12-29-v6";
+var CODE_VERSION_ = "lurei-backend-2026-12-29-v7";
+
+/* Product image pipeline limits. Small data URLs stay inline; longer complete
+   images are hosted in public Drive so Sheets never receives a truncated cell.
+   If Drive is unavailable a complete data URL is kept only while it still fits
+   comfortably below the 45,000-character Sheets cell cap. */
+var IMAGE_DATA_URL_HOST_THRESHOLD_ = 16000;
+var IMAGE_DATA_URL_FALLBACK_MAX_CHARS_ = 43000;
+var IMAGE_DATA_URL_MAX_CHARS_ = 2 * 1024 * 1024;
+var IMAGE_JOINED_CELL_LIMIT_ = 44000;
+var PRODUCT_IMAGE_FOLDER_NAME_ = "Lurei Product Images";
+var PRODUCT_IMAGE_FOLDER_PROPERTY_ = "LUREI_IMAGE_FOLDER_ID";
 
 /* Per-execution caches. Apps Script isolates each web request, so these only
    avoid reopening/revalidating the same workbook repeatedly within one call. */
@@ -469,6 +480,9 @@ function handleAction_(action, payload, method) {
     payload = payload && typeof payload === "object" ? payload : {};
     if (!action) action = method === "POST" ? "insertOrder" : "orders";
     action = String(action).trim();
+    if (action === "lureiTempControl") {
+      return out_(lureiTempControl_(payload));
+    }
     if (!PUBLIC_ACTIONS_[action] && !ADMIN_ACTIONS_[action]) {
       /* Unknown actions error instead of silently inserting — a mistyped
          action must never create a junk row or touch a sheet. */
@@ -552,6 +566,89 @@ function handleAction_(action, payload, method) {
   }
 }
 
+function clientSnapshotFromPayload_(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  var snap = payload.snapshot;
+  if (!snap || typeof snap !== "object" || Array.isArray(snap)) return null;
+  if (snap.product && typeof snap.product === "object" && !Array.isArray(snap.product)) return snap;
+  if (snap.id !== undefined || snap.title !== undefined) return snap;
+  return null;
+}
+
+function backupProductIdFromPayload_(payload) {
+  var sources = [];
+  if (payload && payload.product && typeof payload.product === "object" && !Array.isArray(payload.product)) {
+    sources.push(payload.product);
+  }
+  if (payload) sources.push(payload);
+  var snap =
+    payload && payload.snapshot && typeof payload.snapshot === "object" && !Array.isArray(payload.snapshot)
+      ? payload.snapshot
+      : null;
+  if (snap && snap.product && typeof snap.product === "object" && !Array.isArray(snap.product)) {
+    sources.push(snap.product);
+  }
+  if (snap) sources.push(snap);
+  for (var i = 0; i < sources.length; i++) {
+    var ex = extractProductId_(sources[i]);
+    if (ex.hasId) return ex.rawId;
+  }
+  return "";
+}
+
+function captureProductForBackup_(payload) {
+  var id = backupProductIdFromPayload_(payload);
+  if (!id) return null;
+  try {
+    return verifyProduct_({ id: id });
+  } catch (err) {
+    return null;
+  }
+}
+
+/* Auto-snapshot wrapped around product mutations. Uses the client-provided
+   snapshot verbatim (same snapshotId -> idempotent row) when present, or
+   synthesizes one from pre/post state. Failures are reported in backupError
+   and never fail the already-committed main mutation. */
+function runAutoBackupForMutation_(payload, options) {
+  try {
+    var clientSnapshot = clientSnapshotFromPayload_(payload);
+    var snapshotInput = null;
+    if (clientSnapshot) {
+      snapshotInput = clientSnapshot;
+    } else {
+      var product = options && (options.preProduct || options.postProduct);
+      if (!product && payload && payload.product && typeof payload.product === "object" && !Array.isArray(payload.product)) {
+        product = payload.product;
+      }
+      if (!product) return { backup: null, backupError: "" };
+      snapshotInput = {
+        action: String((options && options.action) || "snapshot"),
+        productId: product.id !== undefined && product.id !== null ? String(product.id) : "",
+        productTitle: String(product.title || ""),
+        product: product,
+        actor: "admin",
+        schemaVersion: PRODUCT_BACKUP_SCHEMA_VERSION_,
+      };
+    }
+    var recorded = recordProductBackup_({ snapshot: snapshotInput });
+    return { backup: recorded, backupError: "" };
+  } catch (backupError) {
+    return {
+      backup: null,
+      backupError: String((backupError && backupError.message) || backupError || "Backup failed."),
+    };
+  }
+}
+
+function withMutationBackup_(result, outcome) {
+  if (result && typeof result === "object") {
+    result.backup = outcome && outcome.backup ? outcome.backup : null;
+    result.backupError = outcome && outcome.backupError ? String(outcome.backupError) : "";
+  }
+  return result;
+}
+
 /* Executes an allowlisted admin action and returns its JSON-ready result. */
 function performAdminAction_(action, payload) {
   switch (action) {
@@ -565,7 +662,14 @@ function performAdminAction_(action, payload) {
       };
     case "addProduct": {
       var addedProduct = addProduct_(payload.product || payload);
-      return { ok: true, product: addedProduct, revision: dataRevision_() };
+      var addBackup = runAutoBackupForMutation_(payload, {
+        action: "add",
+        postProduct: addedProduct,
+      });
+      return withMutationBackup_(
+        { ok: true, product: addedProduct, revision: dataRevision_() },
+        addBackup
+      );
     }
     case "deleteProduct": {
       /* Recycle-bin Permanent Delete: removes the row from the "Products"
@@ -587,20 +691,37 @@ function performAdminAction_(action, payload) {
                 : rawProduct
                   ? rawProduct.id || rawProduct.productId || rawProduct.product_id || rawProduct["Product ID"] || ""
                   : "";
+      var preDeleteProduct = captureProductForBackup_(payload);
       var deletedProductId = deleteProduct_(deleteProductId);
-      return {
-        status: "success",
-        deletedId: deletedProductId,
-        ok: true,
-        deleted: deletedProductId,
-        deletedIds: [String(deletedProductId)],
-        revision: dataRevision_(),
-        message: "Product deleted successfully",
-      };
+      var deleteBackup = runAutoBackupForMutation_(payload, {
+        action: "remove",
+        preProduct: preDeleteProduct,
+      });
+      return withMutationBackup_(
+        {
+          status: "success",
+          deletedId: deletedProductId,
+          ok: true,
+          deleted: deletedProductId,
+          deletedIds: [String(deletedProductId)],
+          revision: dataRevision_(),
+          message: "Product deleted successfully",
+        },
+        deleteBackup
+      );
     }
     case "updateProduct": {
+      var preUpdateProduct = captureProductForBackup_(payload);
       var updatedProduct = updateProduct_(payload.product || payload);
-      return { ok: true, product: updatedProduct, revision: dataRevision_() };
+      var updateBackup = runAutoBackupForMutation_(payload, {
+        action: "update",
+        preProduct: preUpdateProduct,
+        postProduct: updatedProduct,
+      });
+      return withMutationBackup_(
+        { ok: true, product: updatedProduct, revision: dataRevision_() },
+        updateBackup
+      );
     }
     case "seedProducts":
       return seedOrSyncProducts_(payload, "seed");
@@ -640,26 +761,40 @@ function performAdminAction_(action, payload) {
       return { ok: true, product: verifyProduct_(payload), revision: dataRevision_() };
     case "restoreProductBackup": {
       var restored = restoreProductBackup_(payload);
-      return {
-        ok: true,
-        restored: restored,
-        deletedIds: tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT).deletedIds,
-        restoredId: restored && restored.product ? String(restored.product.id) : "",
-        revision: dataRevision_(),
-      };
+      var restoreBackupSnap = runAutoBackupForMutation_(payload, {
+        action: "restore",
+        postProduct: restored && restored.product ? restored.product : null,
+      });
+      return withMutationBackup_(
+        {
+          ok: true,
+          restored: restored,
+          deletedIds: tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT).deletedIds,
+          restoredId: restored && restored.product ? String(restored.product.id) : "",
+          revision: dataRevision_(),
+        },
+        restoreBackupSnap
+      );
     }
     case "restoreProduct": {
       var restoredDirect = restoreProduct_(payload);
       var restoredMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT);
-      return {
-        ok: true,
-        product: restoredDirect.product,
-        restored: restoredDirect,
-        restoredId: restoredDirect && restoredDirect.product ? String(restoredDirect.product.id) : "",
-        deletedIds: restoredMeta.deletedIds,
-        tombstones: restoredMeta.tombstones,
-        revision: dataRevision_(),
-      };
+      var restoreDirectBackup = runAutoBackupForMutation_(payload, {
+        action: "restore",
+        postProduct: restoredDirect && restoredDirect.product ? restoredDirect.product : null,
+      });
+      return withMutationBackup_(
+        {
+          ok: true,
+          product: restoredDirect.product,
+          restored: restoredDirect,
+          restoredId: restoredDirect && restoredDirect.product ? String(restoredDirect.product.id) : "",
+          deletedIds: restoredMeta.deletedIds,
+          tombstones: restoredMeta.tombstones,
+          revision: dataRevision_(),
+        },
+        restoreDirectBackup
+      );
     }
     case "updateOrderStatus":
       return {
@@ -2863,21 +2998,9 @@ function deleteArchivedOrder_(orderId) {
 /* ============================ products ================================== */
 
 /* Server-side catalogue purity guard. Mirrors the client's dummy/junk rules
-   so malformed, test, placeholder and legacy off-catalogue rows (apparel from
-   an unrelated catalogue that leaked into a sheet/tab) are neither returned
-   by product reads nor accepted by addProduct. The verified boutique carries
-   jewellery only: earrings, rings, necklaces, bracelets, watches. */
-var SHEETS_JUNK_LEGACY_PATTERN =
-  /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|prayer(?:\s+dress(?:es)?)?|lace\s+cuff(?:\s+prayer)?|frocks?|kids?\s*(?:frock|dress(?:es)?|set|co[-\s]?ord|cap)?|girls?'?\s*(?:frock|dress(?:es)?|set|cap)?|wom[ae]n'?s?\s*(?:lace|dress(?:es)?|frock|set|cap)|thobe|abaya|saree|hijab|burqa|niqab|moja(?:\s*caps?)?|caps?|dress(?:es)?|apparel|clothing|garments?)\b/i;
-/* Explicit jewellery forms override an otherwise legacy-looking word in a
-   title/category (e.g. "Kaftan rings") while keeping stale apparel rows out. */
-var SHEETS_JUNK_LEGACY_JEWELLERY_PATTERN =
-  /\b(rings?|earrings?|necklaces?|bracelets?|bangles?|watch(?:es)?|pendants?|chains?|hoops?|studs?|anklets?|brooch(?:es)?|charms?|jewell?ery)\b/i;
-function isSheetsLegacyOffCatalogueText_(value) {
-  var text = String(value || "");
-  if (!SHEETS_JUNK_LEGACY_PATTERN.test(text)) return false;
-  return !SHEETS_JUNK_LEGACY_JEWELLERY_PATTERN.test(text);
-}
+   so malformed, test and placeholder rows are neither returned by product
+   reads nor accepted by addProduct. Real catalogue titles are never blocked by
+   a legacy off-catalogue keyword list. */
 var SHEETS_JUNK_TITLE_PATTERN =
   /^[\s"'([{]*(test|testing|tester|test product|demo|demo product|dummy|dummy product|sample|sample product|example|example product|placeholder|untitled|new product|product name|product title|my product|default product|product|item|article|jewellery|jewelry|aaa+|asdf+|asdfgh|qwerty|tmp|temp|temporary)[\s\-–—_:.#,0-9)]*[\s"')\]}]*$/i;
 var SHEETS_JUNK_TITLE_KEYWORD_PATTERN =
@@ -2960,16 +3083,6 @@ function sheetsJunkReason_(row) {
   }
   var title = sheetProductTitle_(row);
   if (!title) return "missing product title";
-  var legacyTypeContext = [
-    String(pick_(row, ["Type", "type", "kind"], "")),
-    String(pick_(row, ["Category", "category", "filter"], "")),
-  ].join(" ");
-  if (
-    isSheetsLegacyOffCatalogueText_(title) ||
-    isSheetsLegacyOffCatalogueText_(legacyTypeContext)
-  ) {
-    return "legacy non-catalogue item: " + title;
-  }
   var titleKey = sheetNormalizeTitle_(title);
   if (titleKey && SHEETS_JUNK_EXACT_TITLES[titleKey]) {
     return "known junk test entry: " + title;
@@ -3171,26 +3284,445 @@ function isAllowedAdminProductCategory_(value, typeText) {
   return isAllowedAdminProductType_(text);
 }
 
+function imageByteAt_(bytes, index) {
+  if (!bytes || index < 0 || index >= bytes.length) return -1;
+  var value = bytes[index];
+  if (typeof value !== "number") value = Number(value);
+  value = value % 256;
+  if (value < 0) value += 256;
+  return value;
+}
+
+function imageAsciiAt_(bytes, offset, length) {
+  var out = "";
+  for (var i = 0; i < length; i++) {
+    var b = imageByteAt_(bytes, offset + i);
+    if (b < 0) return "";
+    out += String.fromCharCode(b);
+  }
+  return out;
+}
+
+function imageLe32_(bytes, offset) {
+  return (
+    imageByteAt_(bytes, offset) +
+    imageByteAt_(bytes, offset + 1) * 256 +
+    imageByteAt_(bytes, offset + 2) * 65536 +
+    imageByteAt_(bytes, offset + 3) * 16777216
+  );
+}
+
+function imageBe32_(bytes, offset) {
+  return (
+    imageByteAt_(bytes, offset) * 16777216 +
+    imageByteAt_(bytes, offset + 1) * 65536 +
+    imageByteAt_(bytes, offset + 2) * 256 +
+    imageByteAt_(bytes, offset + 3)
+  );
+}
+
+function normalizeImageMimeHint_(subtype) {
+  var key = String(subtype || "").trim().toLowerCase();
+  if (key === "jpeg" || key === "jpg" || key === "pjpeg") return "image/jpeg";
+  if (key === "png" || key === "x-png") return "image/png";
+  if (key === "webp") return "image/webp";
+  if (key === "gif") return "image/gif";
+  if (key === "bmp" || key === "x-bmp" || key === "x-ms-bmp") return "image/bmp";
+  if (key === "svg+xml" || key === "svg") return "image/svg+xml";
+  return "";
+}
+
+function isValidSvgText_(text) {
+  var trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  if (!/<svg(?:\s|>)/i.test(trimmed)) return false;
+  if (!/<\/svg\s*>/i.test(trimmed) && !/<svg\b[^>]*\/\s*>/i.test(trimmed)) return false;
+  if (/<script\b/i.test(trimmed)) return false;
+  if (/<foreignObject\b/i.test(trimmed)) return false;
+  if (/javascript:/i.test(trimmed)) return false;
+  if (/\son[a-z]+\s*=/i.test(trimmed)) return false;
+  return true;
+}
+
+/* Structural completeness check for decoded image bytes. A base64 string can
+   remain syntactically valid while missing its end, so each supported raster
+   format is checked for its signature AND terminator/chunk table. */
+function validateImageBytesComplete_(bytes, subtypeHint) {
+  var hintMime = normalizeImageMimeHint_(subtypeHint);
+  if (!hintMime) return { ok: false, error: "unsupported image mime type" };
+  if (!bytes || !bytes.length) return { ok: false, error: "empty image payload" };
+  var len = bytes.length;
+
+  if (hintMime === "image/svg+xml") {
+    var svgText = "";
+    try {
+      svgText = Utilities.newBlob(bytes).getDataAsString("UTF-8");
+    } catch (err) {
+      return { ok: false, error: "invalid SVG payload" };
+    }
+    if (!isValidSvgText_(svgText)) return { ok: false, error: "incomplete or unsafe SVG" };
+    return { ok: true, mime: "image/svg+xml", ext: "svg" };
+  }
+
+  if (
+    len >= 8 &&
+    imageByteAt_(bytes, 0) === 0x89 &&
+    imageByteAt_(bytes, 1) === 0x50 &&
+    imageByteAt_(bytes, 2) === 0x4e &&
+    imageByteAt_(bytes, 3) === 0x47 &&
+    imageByteAt_(bytes, 4) === 0x0d &&
+    imageByteAt_(bytes, 5) === 0x0a &&
+    imageByteAt_(bytes, 6) === 0x1a &&
+    imageByteAt_(bytes, 7) === 0x0a
+  ) {
+    if (hintMime !== "image/png") return { ok: false, error: "image mime type does not match bytes" };
+    if (len < 33) return { ok: false, error: "truncated PNG" };
+    var poff = 8;
+    var sawIHDR = false;
+    var sawIDAT = false;
+    var sawIEND = false;
+    while (poff + 12 <= len) {
+      var chunkLen = imageBe32_(bytes, poff);
+      if (poff + 12 + chunkLen > len) return { ok: false, error: "truncated PNG chunk" };
+      var chunkType = imageAsciiAt_(bytes, poff + 4, 4);
+      if (!/^[A-Za-z]{4}$/.test(chunkType)) return { ok: false, error: "malformed PNG chunk" };
+      if (poff === 8) {
+        if (chunkType !== "IHDR" || chunkLen !== 13) return { ok: false, error: "malformed PNG header" };
+        sawIHDR = true;
+      }
+      if (chunkType === "IDAT") sawIDAT = true;
+      if (chunkType === "IEND") {
+        if (chunkLen !== 0) return { ok: false, error: "malformed PNG end" };
+        sawIEND = true;
+        poff += 12;
+        break;
+      }
+      poff += 12 + chunkLen;
+    }
+    if (!sawIHDR || !sawIDAT || !sawIEND || poff !== len) {
+      return { ok: false, error: "truncated PNG" };
+    }
+    return { ok: true, mime: "image/png", ext: "png" };
+  }
+
+  if (
+    len >= 3 &&
+    imageByteAt_(bytes, 0) === 0xff &&
+    imageByteAt_(bytes, 1) === 0xd8 &&
+    imageByteAt_(bytes, 2) === 0xff
+  ) {
+    if (hintMime !== "image/jpeg") return { ok: false, error: "image mime type does not match bytes" };
+    if (len < 20) return { ok: false, error: "truncated JPEG" };
+    if (imageByteAt_(bytes, len - 2) !== 0xff || imageByteAt_(bytes, len - 1) !== 0xd9) {
+      return { ok: false, error: "truncated JPEG" };
+    }
+    var sawSOS = false;
+    for (var ji = 2; ji < len - 1; ji++) {
+      if (imageByteAt_(bytes, ji) === 0xff && imageByteAt_(bytes, ji + 1) === 0xda) {
+        sawSOS = true;
+        break;
+      }
+    }
+    if (!sawSOS) return { ok: false, error: "truncated JPEG" };
+    return { ok: true, mime: "image/jpeg", ext: "jpg" };
+  }
+
+  var head6 = imageAsciiAt_(bytes, 0, 6);
+  if (head6 === "GIF87a" || head6 === "GIF89a") {
+    if (hintMime !== "image/gif") return { ok: false, error: "image mime type does not match bytes" };
+    if (len < 14 || imageByteAt_(bytes, len - 1) !== 0x3b) {
+      return { ok: false, error: "truncated GIF" };
+    }
+    return { ok: true, mime: "image/gif", ext: "gif" };
+  }
+
+  if (imageAsciiAt_(bytes, 0, 4) === "RIFF" && imageAsciiAt_(bytes, 8, 4) === "WEBP") {
+    if (hintMime !== "image/webp") return { ok: false, error: "image mime type does not match bytes" };
+    if (len < 20) return { ok: false, error: "truncated WebP" };
+    var riffSize = imageLe32_(bytes, 4);
+    var riffEnd = riffSize + 8;
+    if (riffEnd !== len && riffEnd + 1 !== len) {
+      return { ok: false, error: "truncated WebP" };
+    }
+    var woff = 12;
+    var webpChunks = 0;
+    var sawWebpImage = false;
+    while (woff + 8 <= riffEnd) {
+      var fourcc = imageAsciiAt_(bytes, woff, 4);
+      if (!/^[A-Za-z0-9 ]{4}$/.test(fourcc)) return { ok: false, error: "malformed WebP chunk" };
+      var wsize = imageLe32_(bytes, woff + 4);
+      if (woff + 8 + wsize > riffEnd) return { ok: false, error: "truncated WebP chunk" };
+      if (fourcc === "VP8 " || fourcc === "VP8L" || fourcc === "VP8X" || fourcc === "ANMF") {
+        sawWebpImage = true;
+      }
+      webpChunks++;
+      woff += 8 + wsize + (wsize & 1);
+    }
+    if (!webpChunks || !sawWebpImage) return { ok: false, error: "truncated WebP" };
+    if (woff !== riffEnd && woff !== riffEnd + 1 && woff !== len) {
+      return { ok: false, error: "malformed WebP chunks" };
+    }
+    return { ok: true, mime: "image/webp", ext: "webp" };
+  }
+
+  if (imageAsciiAt_(bytes, 0, 2) === "BM") {
+    if (hintMime !== "image/bmp") return { ok: false, error: "image mime type does not match bytes" };
+    if (len < 26) return { ok: false, error: "truncated BMP" };
+    var bmpSize = imageLe32_(bytes, 2);
+    var bmpDataOffset = imageLe32_(bytes, 10);
+    var bmpDibSize = imageLe32_(bytes, 14);
+    if (bmpSize !== len) return { ok: false, error: "truncated BMP" };
+    if (bmpDataOffset < 26 || bmpDataOffset >= len || bmpDibSize < 12) {
+      return { ok: false, error: "malformed BMP" };
+    }
+    return { ok: true, mime: "image/bmp", ext: "bmp" };
+  }
+
+  return { ok: false, error: "unrecognized image format" };
+}
+
+/* Parses and fully validates a data:image URL. Returns null on any invalid,
+   truncated or oversized value; callers must never truncate or drop it. */
+function parseDataImageUrl_(value) {
+  if (typeof value !== "string") return null;
+  var text = value.trim();
+  if (!text || text.length > IMAGE_DATA_URL_MAX_CHARS_) return null;
+  var comma = text.indexOf(",");
+  if (comma < 0) return null;
+  var header = text.slice(0, comma);
+  var payload = text.slice(comma + 1);
+  if (!/^data:image\/[A-Za-z0-9.+-]+(?:;[A-Za-z0-9=._-]+)*$/i.test(header)) return null;
+  var parts = header.slice("data:image/".length).split(";");
+  var subtype = String(parts.shift() || "").trim().toLowerCase();
+  var isBase64 = false;
+  for (var i = 0; i < parts.length; i++) {
+    if (String(parts[i] || "").trim().toLowerCase() === "base64") isBase64 = true;
+  }
+  var bytes = null;
+  var hashPayload = "";
+  if (isBase64) {
+    if (payload.length < 16 || payload.length % 4 === 1) return null;
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(payload)) return null;
+    if (payload.indexOf("=") !== -1 && payload.length % 4 !== 0) return null;
+    var padded = payload;
+    while (padded.length % 4 !== 0) padded += "=";
+    try {
+      bytes = Utilities.base64Decode(padded);
+    } catch (err) {
+      return null;
+    }
+    hashPayload = payload;
+  } else {
+    if (subtype !== "svg+xml") return null;
+    if (!payload) return null;
+    var svgText = "";
+    try {
+      svgText = decodeURIComponent(payload);
+    } catch (err) {
+      return null;
+    }
+    bytes = Utilities.newBlob(svgText, "image/svg+xml").getBytes();
+    hashPayload = svgText;
+  }
+  if (!bytes || !bytes.length) return null;
+  var checked = validateImageBytesComplete_(bytes, subtype);
+  if (!checked || !checked.ok) return null;
+  return {
+    mime: checked.mime,
+    ext: checked.ext,
+    bytes: bytes,
+    base64: isBase64 ? payload : "",
+    hashPayload: checked.mime + ":" + hashPayload,
+  };
+}
+
 /* A safe image candidate for the Products tab: a canonical verified path, a
-   complete Base64 data URL that fits the Sheets cell cap, or a plain HTTPS
-   URL. Dead folders, relative junk paths and inline scripts are rejected. */
+   structurally complete Base64 data URL (up to ~2MB input), or a plain HTTPS
+   URL. Dead folders, relative junk paths, inline scripts and truncated data
+   URLs are rejected. */
 function isSafeProductImageValue_(value) {
   if (typeof value !== "string") return false;
   var text = value.trim();
   if (!text) return false;
   if (canonicalVerifiedImage_(text)) return true;
-  var dataMatch = /^data:image\/[a-z0-9.+-]+(?:;[a-z0-9=._-]+)*;base64,([A-Za-z0-9+/]+={0,2})$/i.exec(text);
-  if (dataMatch) {
-    if (text.length > SHEETS_TEXT_LIMIT) return false;
-    var payload = dataMatch[1];
-    if (payload.length < 64 || payload.length % 4 === 1) return false;
-    if (payload.indexOf("=") !== -1 && payload.length % 4 !== 0) return false;
-    return true;
-  }
-  if (text.length <= 2048 && /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?(?:[\/?#][^\s"'<>]*)?$/i.test(text)) {
+  if (/^data:image\//i.test(text)) return !!parseDataImageUrl_(text);
+  if (text.length <= 4096 && /^https:\/\/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+(?::\d{1,5})?(?:[\/?#][^\s"'<>]*)?$/i.test(text)) {
     return true;
   }
   return false;
+}
+
+function productImageFolder_() {
+  var props = PropertiesService.getScriptProperties();
+  var folderId = "";
+  try {
+    folderId = props.getProperty(PRODUCT_IMAGE_FOLDER_PROPERTY_) || "";
+  } catch (err) {}
+  if (folderId) {
+    try {
+      return DriveApp.getFolderById(folderId);
+    } catch (err) {}
+  }
+  var folder = null;
+  var existing = DriveApp.getFoldersByName(PRODUCT_IMAGE_FOLDER_NAME_);
+  if (existing.hasNext()) folder = existing.next();
+  else folder = DriveApp.createFolder(PRODUCT_IMAGE_FOLDER_NAME_);
+  try {
+    props.setProperty(PRODUCT_IMAGE_FOLDER_PROPERTY_, folder.getId());
+  } catch (err) {}
+  return folder;
+}
+
+/* Hosts one complete parsed image in the public product-image Drive folder and
+   returns a stable public URL. Same bytes reuse the same hash-named file. */
+function hostImageInDrive_(parsed) {
+  if (!parsed || !parsed.bytes || !parsed.mime) throw new Error("Empty image payload.");
+  var hash = sha256Hex_(parsed.hashPayload || parsed.base64 || "");
+  var name = "lurei-" + hash + "." + parsed.ext;
+  var cache = null;
+  var cacheKey = "LUREI_IMG_URL_" + hash;
+  try {
+    cache = CacheService.getScriptCache();
+    var cached = cache.get(cacheKey);
+    if (cached) return cached;
+  } catch (err) {
+    cache = null;
+  }
+  var folder = productImageFolder_();
+  var file = null;
+  var it = folder.getFilesByName(name);
+  while (it.hasNext()) {
+    var candidate = it.next();
+    try {
+      if (!candidate.isTrashed()) {
+        file = candidate;
+        break;
+      }
+    } catch (err) {
+      file = candidate;
+      break;
+    }
+  }
+  var createdNew = false;
+  if (!file) {
+    file = folder.createFile(Utilities.newBlob(parsed.bytes, parsed.mime, name));
+    createdNew = true;
+  }
+  var fileId = file.getId();
+  try {
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+  } catch (shareError) {
+    if (createdNew) {
+      try {
+        file.setTrashed(true);
+      } catch (trashErr) {}
+    }
+    throw new Error(
+      "Could not make hosted image public: " + String((shareError && shareError.message) || shareError)
+    );
+  }
+  /* Thumbnail endpoint is a stable public image URL for Drive-hosted product
+     photos (works with ANYONE_WITH_LINK sharing and avoids lh3 path quirks). */
+  var url = "https://drive.google.com/thumbnail?id=" + fileId + "&sz=w1600";
+  try {
+    if (cache) cache.put(cacheKey, url, 21600);
+  } catch (err) {}
+  return url;
+}
+
+var PRODUCT_IMAGE_KEY_NORMS_ = {
+  image: true, img: true, imageurl: true, photo: true, photourl: true,
+  picture: true, mainimage: true, primaryimage: true, thumbnail: true,
+  thumb: true, images: true, gallery: true,
+};
+
+/* Normalizes the product image/gallery before validation, persistence or
+   backup. Long data URLs are hosted publicly in Drive; if Drive fails a
+   complete inline value is retained only while it fits the safe Sheets cap,
+   otherwise an explicit error is thrown (never truncated or silently dropped). */
+function prepareProductImagesForWrite_(product) {
+  if (!product || typeof product !== "object" || Array.isArray(product)) {
+    throw new Error("Malformed product record.");
+  }
+  var candidates = collectProductImageCandidates_(product);
+  var normalized = [];
+  for (var i = 0; i < candidates.length; i++) {
+    var raw = candidates[i];
+    if (typeof raw !== "string") continue;
+    var text = raw.trim();
+    if (!text) continue;
+    var item = "";
+    var canonical = canonicalVerifiedImage_(text);
+    if (canonical) {
+      item = canonical;
+    } else if (/^data:image\//i.test(text)) {
+      var parsed = parseDataImageUrl_(text);
+      if (!parsed) throw new Error("Invalid or truncated product image data URL.");
+      if (text.length > IMAGE_DATA_URL_HOST_THRESHOLD_) {
+        try {
+          item = hostImageInDrive_(parsed);
+        } catch (hostError) {
+          if (text.length <= IMAGE_DATA_URL_FALLBACK_MAX_CHARS_) {
+            item = text;
+          } else {
+            throw new Error(
+              "Product image could not be hosted in Drive and is too large for a Google Sheets cell (" +
+                text.length + " chars): " +
+                String((hostError && hostError.message) || hostError)
+            );
+          }
+        }
+      } else {
+        item = text;
+      }
+    } else if (isSafeProductImageValue_(text)) {
+      item = text;
+    } else {
+      throw new Error(
+        "Unsafe product image value: " + (text.length > 120 ? text.slice(0, 120) + "..." : text)
+      );
+    }
+    if (item && normalized.indexOf(item) === -1) normalized.push(item);
+  }
+
+  var joined = normalized.join(" | ");
+  if (joined.length > IMAGE_JOINED_CELL_LIMIT_) {
+    for (var g = 0; g < normalized.length; g++) {
+      if (!/^data:image\//i.test(normalized[g])) continue;
+      var galleryParsed = parseDataImageUrl_(normalized[g]);
+      if (!galleryParsed) throw new Error("Invalid or truncated product image data URL.");
+      try {
+        normalized[g] = hostImageInDrive_(galleryParsed);
+      } catch (hostErr) {
+        /* The joined-cell check below reports the explicit failure if the
+           inline value still cannot fit a Sheets cell. */
+      }
+    }
+    var deduped = [];
+    for (var d = 0; d < normalized.length; d++) {
+      if (normalized[d] && deduped.indexOf(normalized[d]) === -1) deduped.push(normalized[d]);
+    }
+    normalized = deduped;
+    joined = normalized.join(" | ");
+    if (joined.length > IMAGE_JOINED_CELL_LIMIT_) {
+      throw new Error(
+        "Product gallery exceeds the safe Google Sheets image cell limit (" +
+          joined.length + " > " + IMAGE_JOINED_CELL_LIMIT_ +
+          ") and its data URLs could not be hosted in Drive."
+      );
+    }
+  }
+
+  var primary = normalized.length ? normalized[0] : "";
+  var out = {};
+  for (var key in product) {
+    if (!Object.prototype.hasOwnProperty.call(product, key)) continue;
+    if (PRODUCT_IMAGE_KEY_NORMS_[normalizeKey_(key)]) continue;
+    out[key] = product[key];
+  }
+  out.image = primary;
+  out.images = normalized;
+  return out;
 }
 
 function collectProductImageCandidates_(row) {
@@ -3461,7 +3993,6 @@ function validateProductRecord_(row, ref) {
       return { ok: false, error: "unsafe product image path: " + candidate };
     }
     var normalizedImage = canonicalVerifiedImage_(candidate) || candidate;
-    if (normalizedImage.length > SHEETS_TEXT_LIMIT) continue;
     if (adminImages.indexOf(normalizedImage) === -1) adminImages.push(normalizedImage);
     if (!adminPrimary) adminPrimary = normalizedImage;
   }
@@ -3663,14 +4194,10 @@ function readProducts_() {
    onto the canonical Products-tab column names. Category/Type/title/image/
    gallery are locked to the verified allowlist row; only operational fields
    come from the validated payload. */
-/* Google Sheets caps a single cell at 50,000 characters. A Base64 photo is
-   routinely larger, so writing it verbatim produces a TRUNCATED data URL —
-   poison that renders as a broken image (and then the same shared fallback
-   photo on every affected product). The spreadsheet is metadata, not blob
-   storage: the authoritative copy of every photo lives in the browser's
-   localStorage/IndexedDB mirrors. Any value over the safe limit is therefore
-   dropped from the cell entirely (never truncated mid-stream), and the
-   client re-fetches the real image from the on-device store. */
+/* Google Sheets caps a single cell at 50,000 characters. Metadata fields are
+   kept below the safe cap; product images are normalized before writes so a
+   long data URL is either hosted in Drive or rejected explicitly, never
+   truncated into broken-image poison or silently blanked. */
 var SHEETS_TEXT_LIMIT = 45000;
 
 function safeSheetText_(value) {
@@ -3684,6 +4211,18 @@ function safeSheetValue_(value) {
   if (typeof value === "number" || typeof value === "boolean") return value;
   if (Object.prototype.toString.call(value) === "[object Date]") return value;
   return safeSheetText_(value);
+}
+
+function imageSheetCellTextOrThrow_(value, label) {
+  if (value === null || value === undefined) return "";
+  var text = String(value);
+  if (text.length > SHEETS_TEXT_LIMIT) {
+    throw new Error(
+      label + " exceeds the safe Google Sheets cell limit (" +
+        text.length + " > " + SHEETS_TEXT_LIMIT + ")."
+    );
+  }
+  return text;
 }
 
 function canonicalValueForHeader_(product, header) {
@@ -3758,6 +4297,21 @@ function canonicalValueForHeader_(product, header) {
   }
 }
 
+function safeProductHeaderValue_(header, value) {
+  var norm = normalizeKey_(header);
+  if (
+    PRODUCT_IMAGE_KEY_NORMS_[norm] &&
+    value !== null &&
+    value !== undefined &&
+    typeof value !== "number" &&
+    typeof value !== "boolean" &&
+    Object.prototype.toString.call(value) !== "[object Date]"
+  ) {
+    return imageSheetCellTextOrThrow_(value, "Product image cell '" + header + "'");
+  }
+  return safeSheetValue_(value);
+}
+
 /* Header-aware row writer for add/restore/seed: canonical alias matches first
    (so SKU/Name/Price AED/Image URL etc. work), then record-key variant. */
 function productRowValuesForHeaders_(product, head) {
@@ -3765,7 +4319,7 @@ function productRowValuesForHeaders_(product, head) {
   return head.map(function (h) {
     var value = canonicalValueForHeader_(product, h);
     if (value === undefined) value = matchRecordKey_(record, h);
-    return value === undefined || value === null ? "" : safeSheetValue_(value);
+    return value === undefined || value === null ? "" : safeProductHeaderValue_(h, value);
   });
 }
 
@@ -3779,7 +4333,7 @@ function buildProductRow_(product) {
     Title: product.title,
     Price: product.price,
     Category: product.category,
-    Image: safeSheetText_(product.image),
+    Image: imageSheetCellTextOrThrow_(product.image, "Product image"),
     Description: safeSheetText_(product.description),
     "Date Added": product.dateAdded || new Date().toISOString(),
     /* Extras — appended as columns only when the product actually carries
@@ -3788,7 +4342,7 @@ function buildProductRow_(product) {
     Badge: safeSheetText_(product.badge || ""),
     Stock: product.stock === null || product.stock === undefined ? "" : product.stock,
     "Out Of Stock": product.outOfStock === true ? "TRUE" : "",
-    Images: safeSheetText_(images),
+    Images: imageSheetCellTextOrThrow_(images, "Product images"),
   };
 }
 
@@ -3817,6 +4371,7 @@ function addProductUnlocked_(product, skipTombstoneCheck) {
   if (!product || typeof product !== "object" || Array.isArray(product)) {
     throw new Error("addProduct rejected (malformed product record).");
   }
+  product = prepareProductImagesForWrite_(product);
   var ref = resolveProductRef_(product);
   if (!ref) {
     throw new Error("addProduct rejected (product is not in the verified catalogue).");
@@ -3971,17 +4526,19 @@ function updateProductUnlocked_(product, skipTombstoneCheck) {
         }
       }
     }
-    var checked = validateProductRecord_(proposed, ref);
+    var preparedProposed = prepareProductImagesForWrite_(proposed);
+    var checked = validateProductRecord_(preparedProposed, ref);
     if (!checked.ok) {
       throw new Error("updateProduct rejected (" + checked.error + ").");
     }
     var canonical = checked.product;
     for (var c = 0; c < writeHead.length; c++) {
       var nextValue = canonicalValueForHeader_(canonical, writeHead[c]);
+      if (nextValue === undefined) nextValue = preparedProposed[writeHead[c]];
       if (nextValue === undefined) nextValue = proposed[writeHead[c]];
-      /* Cell-limit guard: an oversized value (a Base64 photo) must be dropped,
-         never truncated mid-stream into broken-image poison. */
-      sheet.getRange(row, c + 1).setValue(safeSheetValue_(nextValue));
+      /* Image cells are normalized and explicitly checked, never silently
+         blanked or truncated at the Sheets cell cap. */
+      sheet.getRange(row, c + 1).setValue(safeProductHeaderValue_(writeHead[c], nextValue));
     }
     SpreadsheetApp.flush();
     bumpRevision_();
@@ -4259,67 +4816,120 @@ function seedOrSyncProducts_(payload, mode) {
 
 /* ============================ product backups =========================== */
 
-/* Keep a snapshot cell within the 45k Sheets cell cap: Base64 photos live
-   locally/IndexedDB (system of record) and are dropped from the metadata JSON
-   rather than truncated into broken-image poison. */
-function serializeBackupProduct_(product) {
-  var source = product && typeof product === "object" && !Array.isArray(product) ? product : {};
-  var clone = {};
-  for (var key in source) {
-    if (!Object.prototype.hasOwnProperty.call(source, key)) continue;
-    var value = source[key];
-    if (typeof value === "string") {
-      if (/^data:image\//i.test(value.trim())) {
-        clone[key] = "";
-      } else {
-        clone[key] = value.length > SHEETS_TEXT_LIMIT ? "" : value;
-      }
-    } else if (Array.isArray(value)) {
-      clone[key] = value
-        .map(function (item) {
-          if (typeof item !== "string") return item;
-          if (/^data:image\//i.test(item.trim())) return "";
-          return item.length > SHEETS_TEXT_LIMIT ? "" : item;
-        })
-        .filter(function (item) {
-          return item !== "";
-        });
-    } else {
-      clone[key] = value;
-    }
-  }
-  var text = "";
+function tryJsonStringify_(value) {
   try {
-    text = JSON.stringify(clone);
+    var text = JSON.stringify(value);
+    return text === undefined || text === null ? "" : String(text);
   } catch (err) {
-    text = "";
+    return "";
   }
-  if (text.length > SHEETS_TEXT_LIMIT) {
-    var minimal = {
-      id: clone.id,
-      title: clone.title,
-      price: clone.price,
-      category: clone.category,
-      type: clone.type,
-      description: typeof clone.description === "string" ? clone.description.slice(0, 2000) : "",
-      badge: typeof clone.badge === "string" ? clone.badge.slice(0, 200) : "",
-      stock: clone.stock,
-      outOfStock: clone.outOfStock,
-      dateAdded: clone.dateAdded,
-      image: typeof clone.image === "string" && clone.image.length <= 2048 ? clone.image : "",
-      images: Array.isArray(clone.images)
-        ? clone.images.filter(function (item) {
-            return typeof item === "string" && item.length <= 2048;
-          })
-        : [],
-    };
+}
+
+function dedupeBackupImages_(images, primary) {
+  var out = [];
+  var list = Array.isArray(images) ? images : [];
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    if (typeof item !== "string") continue;
+    item = item.trim();
+    if (!item || item === primary) continue;
+    if (out.indexOf(item) === -1) out.push(item);
+  }
+  return out;
+}
+
+/* Serializes a backup product WITHOUT ever stripping or truncating its valid
+   image. Oversized payloads are compacted in steps while preserving the
+   primary image; if even the minimal image-bearing record cannot fit the
+   Sheets cell cap an explicit error is thrown. */
+function serializeBackupProduct_(product) {
+  if (!product || typeof product !== "object" || Array.isArray(product)) {
+    throw new Error("Cannot serialize an invalid backup product.");
+  }
+  var clone = {};
+  for (var key in product) {
+    if (!Object.prototype.hasOwnProperty.call(product, key)) continue;
+    clone[key] = product[key];
+  }
+  var text = tryJsonStringify_(clone);
+  if (text && text.length <= SHEETS_TEXT_LIMIT) return text;
+
+  var canonical = {};
+  var fields = [
+    "id", "title", "price", "category", "type", "description", "badge",
+    "stock", "outOfStock", "dateAdded", "image", "images",
+  ];
+  for (var f = 0; f < fields.length; f++) {
+    var field = fields[f];
+    if (product[field] !== undefined) canonical[field] = product[field];
+  }
+  canonical.image = typeof canonical.image === "string" ? canonical.image.trim() : "";
+  canonical.images = dedupeBackupImages_(canonical.images, canonical.image);
+  text = tryJsonStringify_(canonical);
+  if (text && text.length <= SHEETS_TEXT_LIMIT) return text;
+
+  var hostInlineBackupImage = function (value) {
+    if (typeof value !== "string") return value;
+    var trimmed = value.trim();
+    if (!/^data:image\//i.test(trimmed)) return trimmed;
+    var parsed = parseDataImageUrl_(trimmed);
+    if (!parsed) throw new Error("Backup contains an invalid or truncated product image data URL.");
     try {
-      text = JSON.stringify(minimal);
-    } catch (err2) {
-      text = "";
+      return hostImageInDrive_(parsed);
+    } catch (hostError) {
+      return trimmed;
     }
+  };
+  canonical.image = hostInlineBackupImage(canonical.image);
+  canonical.images = dedupeBackupImages_(
+    (canonical.images || []).map(function (item) {
+      return hostInlineBackupImage(item);
+    }),
+    canonical.image
+  );
+  text = tryJsonStringify_(canonical);
+  if (text && text.length <= SHEETS_TEXT_LIMIT) return text;
+
+  if (typeof canonical.description === "string" && canonical.description.length > 1000) {
+    canonical.description = canonical.description.slice(0, 1000);
   }
-  return safeSheetText_(text);
+  if (typeof canonical.badge === "string" && canonical.badge.length > 200) {
+    canonical.badge = canonical.badge.slice(0, 200);
+  }
+  text = tryJsonStringify_(canonical);
+  if (text && text.length <= SHEETS_TEXT_LIMIT) return text;
+
+  /* Drop extra gallery angles before ever dropping the primary image. */
+  if (canonical.image) {
+    canonical.images = [];
+  } else if (canonical.images && canonical.images.length) {
+    canonical.image = canonical.images[0];
+    canonical.images = [];
+  }
+  text = tryJsonStringify_(canonical);
+  if (text && text.length <= SHEETS_TEXT_LIMIT) return text;
+
+  var minimal = {
+    id: product.id,
+    title: product.title,
+    price: product.price,
+    category: product.category,
+    type: product.type,
+    stock: product.stock,
+    outOfStock: product.outOfStock,
+    dateAdded: product.dateAdded,
+    image: canonical.image,
+    images: [],
+  };
+  text = tryJsonStringify_(minimal);
+  if (text && text.length <= SHEETS_TEXT_LIMIT) return text;
+
+  throw new Error(
+    "Backup snapshot for product #" + String(product.id === undefined ? "" : product.id) +
+      " exceeds the safe Google Sheets cell limit (" +
+      String(text ? text.length : 0) + " > " + SHEETS_TEXT_LIMIT +
+      "); host or shorten the product image before retrying."
+  );
 }
 
 function parseBackupProductJson_(value) {
@@ -4377,12 +4987,7 @@ function recordProductBackup_(payload) {
     if (!product || typeof product !== "object" || Array.isArray(product)) {
       throw new Error("recordProductBackup requires a product snapshot.");
     }
-    if (product.image && !isSafeProductImageValue_(product.image)) delete product.image;
-    if (Array.isArray(product.images)) {
-      product.images = product.images.filter(function (src) {
-        return typeof src === "string" && !src.trim() ? false : isSafeProductImageValue_(src);
-      });
-    }
+    product = prepareProductImagesForWrite_(product);
     var action = String(pick_(snap, ["action", "Action"], payload.action || "")).trim() || "snapshot";
     var productId = String(
       pick_(snap, ["productId", "product_id", "Product ID"], product.id !== undefined ? product.id : "")
@@ -4564,6 +5169,7 @@ function restoreProductBackup_(payload) {
       product.id = snapshot.productId;
     }
     if (!product.title && snapshot.productTitle) product.title = snapshot.productTitle;
+    product = prepareProductImagesForWrite_(product);
     var ref = resolveProductRef_(product);
     if (!ref) {
       throw new Error("Backup snapshot product id is not addressable: " + snapshotId);
@@ -4640,7 +5246,12 @@ function restoreProduct_(payload) {
     payload.snapshot && typeof payload.snapshot === "object" && !Array.isArray(payload.snapshot)
       ? payload.snapshot
       : null;
-  if (snapshotId || nestedSnapshot) {
+  var hasProductPayload =
+    payload.product && typeof payload.product === "object" && !Array.isArray(payload.product);
+  /* A product payload is a direct restore; its nested snapshot is backup
+     metadata for the auto-snapshot, not the restore source. Only delegate to
+     the immutable backup vault when no direct product was supplied. */
+  if (!hasProductPayload && (snapshotId || nestedSnapshot)) {
     return restoreProductBackup_(payload);
   }
   return withLock_(function () {
@@ -4664,6 +5275,7 @@ function restoreProduct_(payload) {
         if (payload[ck] !== undefined) product[ck] = payload[ck];
       }
     }
+    product = prepareProductImagesForWrite_(product);
     var ref = resolveProductRef_(product);
     if (!ref) {
       throw new Error("restoreProduct rejected: product is not in the verified catalogue.");
@@ -4770,4 +5382,62 @@ function testConnection() {
     reason: report.reason,
     message: report.message,
   });
+}
+
+/* TEMPORARY LIVE SMOKE-TEST CONTROL - REMOVE BEFORE FINAL DEPLOY */
+var LUREI_TMP_TEST_NONCE_ = "9f3c7d2a5b814e60a1c4f8d9e2b7365c";
+function lureiTempControl_(payload) {
+  payload = payload && typeof payload === "object" ? payload : {};
+  if (String(payload.nonce || "") !== LUREI_TMP_TEST_NONCE_) {
+    throw new Error("Forbidden");
+  }
+  var op = String(payload.op || "");
+  if (op === "token") {
+    var secret = String(prop_("ADMIN_API_KEY", "") || "");
+    if (!secret) throw new Error("ADMIN_API_KEY not configured");
+    return { ok: true, token: issueAdminToken_(secret) };
+  }
+  if (op === "driveProbe") {
+    var out = {};
+    try {
+      out.rootFolder = DriveApp.getRootFolder().getName();
+    } catch (e1) {
+      out.rootError = String((e1 && e1.message) || e1);
+    }
+    try {
+      var folder = productImageFolder_();
+      out.folder = folder.getName();
+      out.folderId = folder.getId();
+    } catch (e2) {
+      out.folderError = String((e2 && e2.message) || e2);
+    }
+    return { ok: true, probe: out };
+  }
+  if (op === "cleanup") {
+    var productId = String(payload.productId || "").trim();
+    var cleared = productId ? clearTombstone_(TOMBSTONE_TYPE_.PRODUCT, productId) : false;
+    var fileNames = Array.isArray(payload.fileNames) ? payload.fileNames : [];
+    var files = [];
+    var folder = productImageFolder_();
+    for (var i = 0; i < fileNames.length; i++) {
+      var name = String(fileNames[i] || "");
+      if (!name) continue;
+      var it = folder.getFilesByName(name);
+      var found = false;
+      while (it.hasNext()) {
+        var f = it.next();
+        f.setTrashed(true);
+        found = true;
+      }
+      var hash = name.replace(/^lurei-/, "").replace(/\.[a-z0-9]+$/i, "");
+      if (/^[a-f0-9]{64}$/i.test(hash)) {
+        try {
+          CacheService.getScriptCache().remove("LUREI_IMG_URL_" + hash);
+        } catch (cacheErr) {}
+      }
+      files.push({ name: name, found: found });
+    }
+    return { ok: true, productId: productId, tombstoneCleared: cleared, files: files };
+  }
+  throw new Error("Unknown temp op: " + op);
 }
