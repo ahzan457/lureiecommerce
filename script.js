@@ -3687,6 +3687,16 @@
      off-catalogue shapes are quarantined wherever they surface. */
   var DUMMY_LEGACY_OFF_CATALOGUE_PATTERN =
     /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|prayer(?:\s+dress(?:es)?)?|lace\s+cuff(?:\s+prayer)?|frocks?|kids?\s*(?:frock|dress(?:es)?|set|co[-\s]?ord|cap)?|girls?'?\s*(?:frock|dress(?:es)?|set|cap)?|wom[ae]n'?s?\s*(?:lace|dress(?:es)?|frock|set|cap)|thobe|abaya|saree|hijab|burqa|niqab|moja(?:\s*caps?)?|caps?|dress(?:es)?|apparel|clothing|garments?)\b/i;
+  /* Explicit jewellery forms override an otherwise legacy-looking word in a
+     title/category, so a real admin creation such as "Kaftan rings" publishes
+     while stale "Kaftan" / "Prayer Dress" rows stay quarantined. */
+  var DUMMY_LEGACY_JEWELLERY_PATTERN =
+    /\b(rings?|earrings?|necklaces?|bracelets?|bangles?|watch(?:es)?|pendants?|chains?|hoops?|studs?|anklets?|brooch(?:es)?|charms?|jewell?ery)\b/i;
+  var isLegacyOffCatalogueText = function (value) {
+    var text = String(value || "");
+    if (!DUMMY_LEGACY_OFF_CATALOGUE_PATTERN.test(text)) return false;
+    return !DUMMY_LEGACY_JEWELLERY_PATTERN.test(text);
+  };
   /* Short initials that appeared as junk placeholder rows in old caches.
      These are always quarantined — even when the stale row borrowed a real
      product photo or description — so GL/CS/TL/EI/WL can never paint an
@@ -3736,12 +3746,11 @@
     var title = String(product.title || product.name || "").trim();
     if (!title) return null;
     var titleKey = normalizeTitle(title);
-    var legacyContext = [
-      title,
+    var legacyTypeContext = [
       String(product.type || ""),
       String(product.category || ""),
     ].join(" ");
-    if (DUMMY_LEGACY_OFF_CATALOGUE_PATTERN.test(legacyContext)) {
+    if (isLegacyOffCatalogueText(title) || isLegacyOffCatalogueText(legacyTypeContext)) {
       return "legacy non-catalogue item: " + title;
     }
     if (titleKey && DUMMY_EXACT_TITLES[titleKey]) {

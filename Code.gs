@@ -2869,6 +2869,15 @@ function deleteArchivedOrder_(orderId) {
    jewellery only: earrings, rings, necklaces, bracelets, watches. */
 var SHEETS_JUNK_LEGACY_PATTERN =
   /\b(kaftans?|co[-\s]?ord(?:\s+sets?)?|maxi\s+dress(?:es)?|prayer(?:\s+dress(?:es)?)?|lace\s+cuff(?:\s+prayer)?|frocks?|kids?\s*(?:frock|dress(?:es)?|set|co[-\s]?ord|cap)?|girls?'?\s*(?:frock|dress(?:es)?|set|cap)?|wom[ae]n'?s?\s*(?:lace|dress(?:es)?|frock|set|cap)|thobe|abaya|saree|hijab|burqa|niqab|moja(?:\s*caps?)?|caps?|dress(?:es)?|apparel|clothing|garments?)\b/i;
+/* Explicit jewellery forms override an otherwise legacy-looking word in a
+   title/category (e.g. "Kaftan rings") while keeping stale apparel rows out. */
+var SHEETS_JUNK_LEGACY_JEWELLERY_PATTERN =
+  /\b(rings?|earrings?|necklaces?|bracelets?|bangles?|watch(?:es)?|pendants?|chains?|hoops?|studs?|anklets?|brooch(?:es)?|charms?|jewell?ery)\b/i;
+function isSheetsLegacyOffCatalogueText_(value) {
+  var text = String(value || "");
+  if (!SHEETS_JUNK_LEGACY_PATTERN.test(text)) return false;
+  return !SHEETS_JUNK_LEGACY_JEWELLERY_PATTERN.test(text);
+}
 var SHEETS_JUNK_TITLE_PATTERN =
   /^[\s"'([{]*(test|testing|tester|test product|demo|demo product|dummy|dummy product|sample|sample product|example|example product|placeholder|untitled|new product|product name|product title|my product|default product|product|item|article|jewellery|jewelry|aaa+|asdf+|asdfgh|qwerty|tmp|temp|temporary)[\s\-–—_:.#,0-9)]*[\s"')\]}]*$/i;
 var SHEETS_JUNK_TITLE_KEYWORD_PATTERN =
@@ -2951,12 +2960,14 @@ function sheetsJunkReason_(row) {
   }
   var title = sheetProductTitle_(row);
   if (!title) return "missing product title";
-  var legacyContext = [
-    title,
+  var legacyTypeContext = [
     String(pick_(row, ["Type", "type", "kind"], "")),
     String(pick_(row, ["Category", "category", "filter"], "")),
   ].join(" ");
-  if (SHEETS_JUNK_LEGACY_PATTERN.test(legacyContext)) {
+  if (
+    isSheetsLegacyOffCatalogueText_(title) ||
+    isSheetsLegacyOffCatalogueText_(legacyTypeContext)
+  ) {
     return "legacy non-catalogue item: " + title;
   }
   var titleKey = sheetNormalizeTitle_(title);
