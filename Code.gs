@@ -193,7 +193,7 @@ var TOMBSTONE_TYPE_ = {
   PRODUCT: "product",
 };
 var DATA_REVISION_PROPERTY_ = "LUREI_DATA_REVISION";
-var CODE_VERSION_ = "lurei-backend-2026-12-30-v9";
+var CODE_VERSION_ = "lurei-backend-2026-12-30-v10";
 
 /* Product image pipeline limits. Small data URLs stay inline; longer complete
    images are hosted in public Drive so Sheets never receives a truncated cell.
@@ -211,6 +211,63 @@ var PRODUCT_IMAGE_FOLDER_PROPERTY_ = "LUREI_IMAGE_FOLDER_ID";
 var cachedSpreadsheet_ = null;
 var ensuredStructureSpreadsheetId_ = "";
 var ensuringDatabaseStructure_ = false;
+var cachedHeaders_ = {};
+var cachedTombstones_ = null;
+
+/* Cross-execution CacheService helpers. Values are bounded below the ~100KB
+   CacheService entry limit; oversized responses simply skip caching. */
+var READ_CACHE_TTL_SECONDS_ = 300;
+var STRUCTURE_CACHE_TTL_SECONDS_ = 21600;
+var CACHE_MAX_JSON_CHARS_ = 90000;
+
+function scriptCacheGet_(key) {
+  try {
+    var cache = CacheService.getScriptCache();
+    return cache ? cache.get(String(key)) : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+function scriptCachePut_(key, value, ttlSeconds) {
+  try {
+    var text = String(value);
+    if (!text || text.length > CACHE_MAX_JSON_CHARS_) return false;
+    var cache = CacheService.getScriptCache();
+    if (!cache) return false;
+    cache.put(String(key), text, Math.max(1, Number(ttlSeconds) || READ_CACHE_TTL_SECONDS_));
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+function cacheGetJson_(key) {
+  var raw = scriptCacheGet_(key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    return null;
+  }
+}
+
+function cachePutJson_(key, value, ttlSeconds) {
+  try {
+    var raw = JSON.stringify(value);
+    return scriptCachePut_(key, raw, ttlSeconds);
+  } catch (err) {
+    return false;
+  }
+}
+
+function invalidateHeaderCache_() {
+  cachedHeaders_ = {};
+}
+
+function invalidateTombstoneCache_() {
+  cachedTombstones_ = null;
+}
 
 /* Explicit action allowlists. Unknown actions are refused before any sheet
    access; admin actions additionally require a valid server token. */
@@ -471,6 +528,54 @@ function payloadFromParams_(params) {
   return payload;
 }
 
+function getProductsReportCached_(revision) {
+  var rev = revision !== undefined && revision !== null ? Number(revision) : dataRevision_();
+  var key = "LUREI_R_products_" + CODE_VERSION_ + "_" + String(rev);
+  var cached = cacheGetJson_(key);
+  if (cached && Array.isArray(cached.products)) return cached;
+  var report = readProductsReport_();
+  report.ok = true;
+  report.revision = rev;
+  cachePutJson_(key, report, READ_CACHE_TTL_SECONDS_);
+  return report;
+}
+
+function readOrdersPayloadCached_() {
+  var rev = dataRevision_();
+  var key = "LUREI_R_orders_" + CODE_VERSION_ + "_" + String(rev);
+  var cached = cacheGetJson_(key);
+  if (cached && Array.isArray(cached.orders)) return cached;
+  var meta = tombstoneMetadata_(TOMBSTONE_TYPE_.ORDER);
+  var payload = {
+    ok: true,
+    orders: readOrderRows_(),
+    deletedIds: meta.deletedIds,
+    tombstones: meta.tombstones,
+    revision: rev,
+  };
+  cachePutJson_(key, payload, READ_CACHE_TTL_SECONDS_);
+  return payload;
+}
+
+function readArchivedOrdersPayloadCached_() {
+  var rev = dataRevision_();
+  var key = "LUREI_R_archivedOrders_" + CODE_VERSION_ + "_" + String(rev);
+  var cached = cacheGetJson_(key);
+  if (cached && Array.isArray(cached.archivedOrders)) return cached;
+  var meta = tombstoneMetadata_(TOMBSTONE_TYPE_.ARCHIVED_ORDER);
+  var rows = readArchivedOrderRows_();
+  var payload = {
+    ok: true,
+    archivedOrders: rows,
+    orders: rows,
+    deletedIds: meta.deletedIds,
+    tombstones: meta.tombstones,
+    revision: rev,
+  };
+  cachePutJson_(key, payload, READ_CACHE_TTL_SECONDS_);
+  return payload;
+}
+
 /* Shared action dispatcher for both doGet and doPost. Public by design:
    products, signIn and insertOrder. Every other action is allowlisted in
    ADMIN_ACTIONS_ and requires a valid server token. Admin mutations also
@@ -491,9 +596,7 @@ function handleAction_(action, payload, method) {
       return out_({ ok: false, error: "Unknown action: " + action });
     }
     if (action === "products") {
-      var report = readProductsReport_();
-      report.ok = true;
-      return out_(report);
+      return out_(getProductsReportCached_(dataRevision_()));
     }
     if (action === "signIn") {
       try {
@@ -514,8 +617,12 @@ function handleAction_(action, payload, method) {
     }
     if (!isAdmin_(payload.apiKey)) return out_({ ok: false, error: "Unauthorized" });
     if (action === "health") {
-      var healthReport = readProductsReport_();
-      return out_({
+      var healthRev = dataRevision_();
+      var healthKey = "LUREI_R_health_" + CODE_VERSION_ + "_" + String(healthRev);
+      var cachedHealth = cacheGetJson_(healthKey);
+      if (cachedHealth && cachedHealth.ok === true) return out_(cachedHealth);
+      var healthReport = getProductsReportCached_(healthRev);
+      var healthPayload = {
         ok: true,
         configured: true,
         version: CODE_VERSION_,
@@ -529,30 +636,16 @@ function handleAction_(action, payload, method) {
         reason: healthReport.reason,
         message: healthReport.message,
         deletedIds: healthReport.deletedIds || [],
-        revision: healthReport.revision || dataRevision_(),
-      });
+        revision: healthRev,
+      };
+      cachePutJson_(healthKey, healthPayload, READ_CACHE_TTL_SECONDS_);
+      return out_(healthPayload);
     }
     if (action === "orders") {
-      var orderMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.ORDER);
-      return out_({
-        ok: true,
-        orders: readOrderRows_(),
-        deletedIds: orderMeta.deletedIds,
-        tombstones: orderMeta.tombstones,
-        revision: orderMeta.revision,
-      });
+      return out_(readOrdersPayloadCached_());
     }
     if (action === "archivedOrders" || action === "listArchivedOrders") {
-      var archivedMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.ARCHIVED_ORDER);
-      var archivedRows = readArchivedOrderRows_();
-      return out_({
-        ok: true,
-        archivedOrders: archivedRows,
-        orders: archivedRows,
-        deletedIds: archivedMeta.deletedIds,
-        tombstones: archivedMeta.tombstones,
-        revision: archivedMeta.revision,
-      });
+      return out_(readArchivedOrdersPayloadCached_());
     }
     var result;
     if (ADMIN_MUTATION_ACTIONS_[action]) {
@@ -656,12 +749,7 @@ function performAdminAction_(action, payload) {
   switch (action) {
     case "listArchivedOrders":
     case "archivedOrders":
-      return {
-        ok: true,
-        archivedOrders: readArchivedOrderRows_(),
-        deletedIds: tombstoneMetadata_(TOMBSTONE_TYPE_.ARCHIVED_ORDER).deletedIds,
-        revision: dataRevision_(),
-      };
+      return readArchivedOrdersPayloadCached_();
     case "addProduct": {
       var addedProduct = addProduct_(payload.product || payload);
       var addBackup = runAutoBackupForMutation_(payload, {
@@ -754,13 +842,25 @@ function performAdminAction_(action, payload) {
     case "recordProductBackup":
       return { ok: true, snapshot: recordProductBackup_(payload), revision: dataRevision_() };
     case "listProductBackups": {
+      var backupRev = dataRevision_();
+      var backupFilter = String(pick_(payload, ["productId", "product_id", "id"], "")).trim();
+      var backupIncludeProducts =
+        payload.includeProducts === true || payload.include_products === true;
+      var backupCacheKey =
+        "LUREI_R_backups_" + CODE_VERSION_ + "_" + String(backupRev) + "_" +
+        (backupIncludeProducts ? "full" : "slim") + "_" +
+        (backupFilter ? sha256Hex_(backupFilter).slice(0, 16) : "all");
+      var cachedBackups = cacheGetJson_(backupCacheKey);
+      if (cachedBackups && Array.isArray(cachedBackups.snapshots)) return cachedBackups;
       var backupMeta = tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT);
-      return {
+      var backupPayload = {
         ok: true,
         snapshots: listProductBackups_(payload),
         deletedIds: backupMeta.deletedIds,
-        revision: backupMeta.revision,
+        revision: backupRev,
       };
+      cachePutJson_(backupCacheKey, backupPayload, READ_CACHE_TTL_SECONDS_);
+      return backupPayload;
     }
     case "deleteProductBackup": {
       var removedBackup = deleteProductBackup_(payload);
@@ -1099,12 +1199,21 @@ function normalizeTombstoneType_(type) {
   return "";
 }
 
-/* Reads every persistent tombstone. Read-only: never creates the tab. */
-function readTombstones_() {
+/* Reads every persistent tombstone. Read-only: never creates the tab.
+   Memoized per execution and invalidated by registerTombstone_/clearTombstone_
+   so one request never scans the same tab more than once. */
+function readTombstones_(force) {
+  if (!force && cachedTombstones_) return cachedTombstones_;
   var sheet = deletedRecordsSheet_();
-  if (!sheet || sheet.getLastRow() < 2) return [];
+  if (!sheet || sheet.getLastRow() < 2) {
+    cachedTombstones_ = [];
+    return cachedTombstones_;
+  }
   var head = headers_(sheet);
-  if (!head.length) return [];
+  if (!head.length) {
+    cachedTombstones_ = [];
+    return cachedTombstones_;
+  }
   var data = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
   var result = [];
   for (var i = 0; i < data.length; i++) {
@@ -1128,6 +1237,7 @@ function readTombstones_() {
       reason: String(pick_(row, ["Reason", "reason"], "")).trim(),
     });
   }
+  cachedTombstones_ = result;
   return result;
 }
 
@@ -1140,6 +1250,38 @@ function tombstoneIdSet_(type) {
     if (all[i].type === canonical) set[all[i].normalizedId] = true;
   }
   return set;
+}
+
+/* Deletes row numbers (sheet rows, 2+) in contiguous batches, from the bottom
+   up so earlier row numbers stay valid. */
+function deleteRowsBatched_(sheet, rowNumbers) {
+  if (!sheet || !rowNumbers || !rowNumbers.length) return 0;
+  var unique = [];
+  var sorted = rowNumbers.slice().sort(function (a, b) { return a - b; });
+  for (var i = 0; i < sorted.length; i++) {
+    var row = Number(sorted[i]);
+    if (!isFinite(row) || row < 2 || Math.floor(row) !== row) continue;
+    if (!unique.length || unique[unique.length - 1] !== row) unique.push(row);
+  }
+  if (!unique.length) return 0;
+  var groups = [];
+  var start = unique[0];
+  var end = unique[0];
+  for (var u = 1; u < unique.length; u++) {
+    if (unique[u] === end + 1) {
+      end = unique[u];
+    } else {
+      groups.push({ start: start, end: end });
+      start = unique[u];
+      end = unique[u];
+    }
+  }
+  groups.push({ start: start, end: end });
+  for (var g = groups.length - 1; g >= 0; g--) {
+    var group = groups[g];
+    sheet.deleteRows(group.start, group.end - group.start + 1);
+  }
+  return unique.length;
 }
 
 function findTombstoneRow_(sheet, type, id) {
@@ -1203,6 +1345,7 @@ function registerTombstone_(type, id, reason, rowId) {
     "Row ID": rowId === undefined || rowId === null ? "" : rowId,
     Reason: reason ? String(reason) : "",
   });
+  invalidateTombstoneCache_();
   SpreadsheetApp.flush();
   return { updated: true, type: canonical, recordId: raw, revision: revision, deletedAt: deletedAt };
 }
@@ -1228,18 +1371,18 @@ function clearTombstone_(type, id) {
     if (rowType === canonical && rowId === key) rowsToDelete.push(i + 2);
   }
   if (!rowsToDelete.length) return false;
-  for (var r = rowsToDelete.length - 1; r >= 0; r--) sheet.deleteRow(rowsToDelete[r]);
+  var deletedRowsCount = deleteRowsBatched_(sheet, rowsToDelete);
+  invalidateTombstoneCache_();
   SpreadsheetApp.flush();
   bumpRevision_();
-  return true;
+  return deletedRowsCount > 0;
 }
 
-function tombstoneMetadata_(type) {
+function tombstoneMetadataFrom_(all, type, revision) {
   var canonical = normalizeTombstoneType_(type);
   var tombstones = [];
   var deletedIds = [];
   if (canonical) {
-    var all = readTombstones_();
     for (var i = 0; i < all.length; i++) {
       if (all[i].type !== canonical) continue;
       deletedIds.push(all[i].recordId);
@@ -1253,7 +1396,15 @@ function tombstoneMetadata_(type) {
       });
     }
   }
-  return { deletedIds: deletedIds, tombstones: tombstones, revision: dataRevision_() };
+  return {
+    deletedIds: deletedIds,
+    tombstones: tombstones,
+    revision: revision !== undefined && revision !== null ? revision : dataRevision_(),
+  };
+}
+
+function tombstoneMetadata_(type) {
+  return tombstoneMetadataFrom_(readTombstones_(), type, dataRevision_());
 }
 
 function requestKeyFrom_(payload) {
@@ -1349,6 +1500,7 @@ function ensureCanonicalHeaders_(sheet, canonicalHeaders) {
       .getRange(1, 1, 1, canonicalHeaders.length)
       .setValues([canonicalHeaders.slice()])
       .setFontWeight("bold");
+    invalidateHeaderCache_();
     SpreadsheetApp.flush();
     return true;
   }
@@ -1368,6 +1520,7 @@ function ensureCanonicalHeaders_(sheet, canonicalHeaders) {
   }
   if (!missing.length) return false;
   sheet.getRange(1, nextCol, 1, missing.length).setValues([missing]).setFontWeight("bold");
+  invalidateHeaderCache_();
   SpreadsheetApp.flush();
   return true;
 }
@@ -1624,6 +1777,16 @@ function ensureDatabaseTabs_(spreadsheet) {
   SpreadsheetApp.flush();
 }
 
+function rememberSpreadsheet_(spreadsheet) {
+  if (!spreadsheet) return null;
+  cachedSpreadsheet_ = spreadsheet;
+  try {
+    var id = String(spreadsheet.getId() || "").trim();
+    if (id) scriptCachePut_("LUREI_SSID_" + CODE_VERSION_, id, STRUCTURE_CACHE_TTL_SECONDS_);
+  } catch (err) {}
+  return spreadsheet;
+}
+
 function ensureDatabaseStructure_(spreadsheet) {
   if (!spreadsheet) throw new Error("A spreadsheet instance is required.");
   var id = "";
@@ -1631,14 +1794,26 @@ function ensureDatabaseStructure_(spreadsheet) {
     id = String(spreadsheet.getId() || "");
   } catch (errId) {}
   if (id && ensuredStructureSpreadsheetId_ === id) return;
+  var markerKey = id ? "LUREI_STRUCT_OK_" + CODE_VERSION_ + "_" + id : "";
+  if (markerKey && scriptCacheGet_(markerKey) === "1") {
+    ensuredStructureSpreadsheetId_ = id;
+    return;
+  }
   if (ensuringDatabaseStructure_) return;
   withLock_(function () {
     if (id && ensuredStructureSpreadsheetId_ === id) return;
+    if (markerKey && scriptCacheGet_(markerKey) === "1") {
+      ensuredStructureSpreadsheetId_ = id;
+      return;
+    }
     if (ensuringDatabaseStructure_) return;
     ensuringDatabaseStructure_ = true;
     try {
       ensureDatabaseTabs_(spreadsheet);
-      if (id) ensuredStructureSpreadsheetId_ = id;
+      if (id) {
+        ensuredStructureSpreadsheetId_ = id;
+        scriptCachePut_(markerKey, "1", STRUCTURE_CACHE_TTL_SECONDS_);
+      }
     } finally {
       ensuringDatabaseStructure_ = false;
     }
@@ -1656,6 +1831,18 @@ function ensureDatabaseStructure_(spreadsheet) {
       recovery. */
 function resolveSpreadsheet_() {
   if (cachedSpreadsheet_) return cachedSpreadsheet_;
+  /* Fast path: reuse the cached spreadsheet id from CacheService so ordinary
+     reads open the workbook directly without waiting on the script lock. */
+  var cachedId = scriptCacheGet_("LUREI_SSID_" + CODE_VERSION_);
+  if (cachedId) {
+    try {
+      var fastSpreadsheet = SpreadsheetApp.openById(String(cachedId));
+      if (fastSpreadsheet) {
+        cachedSpreadsheet_ = fastSpreadsheet;
+        return fastSpreadsheet;
+      }
+    } catch (errFast) {}
+  }
   return withLock_(function () {
     if (cachedSpreadsheet_) return cachedSpreadsheet_;
     var props = PropertiesService.getScriptProperties();
@@ -1691,12 +1878,10 @@ function resolveSpreadsheet_() {
       try {
         props.setProperty(SPREADSHEET_ID_PROPERTY_, activeId);
       } catch (errSaveSwitch) {}
-      cachedSpreadsheet_ = active;
-      return active;
+      return rememberSpreadsheet_(active);
     }
     if (configured) {
-      cachedSpreadsheet_ = configured;
-      return configured;
+      return rememberSpreadsheet_(configured);
     }
     if (active) {
       if (activeId && activeId !== configuredId) {
@@ -1704,8 +1889,7 @@ function resolveSpreadsheet_() {
           props.setProperty(SPREADSHEET_ID_PROPERTY_, activeId);
         } catch (errSaveActive) {}
       }
-      cachedSpreadsheet_ = active;
-      return active;
+      return rememberSpreadsheet_(active);
     }
     var created = SpreadsheetApp.create(DATABASE_SPREADSHEET_TITLE_);
     if (!created) {
@@ -1736,8 +1920,7 @@ function resolveSpreadsheet_() {
           String((errSaveCreated && errSaveCreated.message) || errSaveCreated)
       );
     }
-    cachedSpreadsheet_ = created;
-    return created;
+    return rememberSpreadsheet_(created);
   });
 }
 
@@ -2004,13 +2187,22 @@ function requireProducts_() {
 }
 
 function headers_(sheet) {
-  if (!sheet || sheet.getLastRow() < 1 || sheet.getLastColumn() < 1) return [];
-  return sheet
-    .getRange(1, 1, 1, sheet.getLastColumn())
+  if (!sheet) return [];
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow < 1 || lastCol < 1) return [];
+  var cacheKey = String(sheet.getName()) + "|" + String(lastCol);
+  if (Object.prototype.hasOwnProperty.call(cachedHeaders_, cacheKey)) {
+    return cachedHeaders_[cacheKey].slice();
+  }
+  var head = sheet
+    .getRange(1, 1, 1, lastCol)
     .getValues()[0]
     .map(function (h) {
       return String(h);
     });
+  cachedHeaders_[cacheKey] = head;
+  return head.slice();
 }
 
 function columnIndex_(sheet, name) {
@@ -2019,13 +2211,15 @@ function columnIndex_(sheet, name) {
 }
 
 /* First 1-based column matching any of the names, or -1. Falls back to a
-   case/punctuation-insensitive header match. */
+   case/punctuation-insensitive header match. Reads the header row once. */
 function columnByNames_(sheet, names) {
-  for (var i = 0; i < names.length; i++) {
-    var col = columnIndex_(sheet, names[i]);
-    if (col !== -1) return col;
-  }
+  if (!sheet || !names || !names.length) return -1;
   var head = headers_(sheet);
+  if (!head.length) return -1;
+  for (var i = 0; i < names.length; i++) {
+    var exact = head.indexOf(names[i]);
+    if (exact !== -1) return exact + 1;
+  }
   var wanted = [];
   for (var n = 0; n < names.length; n++) wanted.push(normalizeKey_(names[n]));
   for (var c = 0; c < head.length; c++) {
@@ -2039,6 +2233,7 @@ function ensureProductColumn_(sheet, name) {
   if (!sheet) return;
   if (columnByNames_(sheet, [name]) !== -1) return;
   sheet.getRange(1, sheet.getLastColumn() + 1).setValue(name);
+  invalidateHeaderCache_();
 }
 
 function countRows_(sheet) {
@@ -2108,17 +2303,15 @@ function rowObject_(head, values) {
   return obj;
 }
 
-function findRowBy_(sheet, column, value) {
-  /* Exact canonical header first, then normalized spelling fallback
+function findRowByNames_(sheet, names, value) {
+  /* Exact canonical headers first, then normalized spelling fallback
      (e.g. "Snapshot ID" matches a legacy "snapshot_id" column). */
-  var col = columnByNames_(sheet, [column]);
+  var col = columnByNames_(sheet, names);
   if (col === -1) return null;
   var lastRow = sheet.getLastRow();
   if (lastRow < 2) return null;
   /* Normalized comparison: both sides become trimmed, case-folded strings,
-     so "LUREI-123 ", "lurei-123" and "LUREI-123" all match the same row.
-     Case-sensitive misses used to surface as "No order with id" and the
-     dashboard reported them as "database refused to delete". */
+     so "LUREI-123 ", "lurei-123" and "LUREI-123" all match the same row. */
   var key = normalizeId_(value);
   if (!key) return null;
   var values = sheet.getRange(2, col, lastRow - 1, 1).getValues();
@@ -2126,6 +2319,10 @@ function findRowBy_(sheet, column, value) {
     if (normalizeId_(values[i][0]) === key) return i + 2;
   }
   return null;
+}
+
+function findRowBy_(sheet, column, value) {
+  return findRowByNames_(sheet, [column], value);
 }
 
 /* Canonical ID form for every comparison in this file: trimmed and
@@ -2177,10 +2374,8 @@ function findOrderRow_(sheet, id) {
   var key = normalizeId_(id);
   if (!key) return null;
   var names = ["Order ID", "OrderID", "Order Id", "ORDER ID", "order_id", "orderId", "ID", "id"];
-  for (var n = 0; n < names.length; n++) {
-    var row = findRowBy_(sheet, names[n], key);
-    if (row) return row;
-  }
+  var row = findRowByNames_(sheet, names, key);
+  if (row) return row;
   /* Last resort: scan columns A and B directly for legacy sheets whose
      header matches none of the spellings above. Normalized on both sides. */
   try {
@@ -2226,6 +2421,7 @@ function appendByHeaders_(sheet, record) {
     var canonical = canonicalHeadersForSheet_(sheet);
     if (canonical.length) {
       sheet.getRange(1, 1, 1, canonical.length).setValues([canonical]).setFontWeight("bold");
+      invalidateHeaderCache_();
       head = canonical;
     } else {
       throw new Error(
@@ -4057,7 +4253,11 @@ function readProductsReport_() {
     deletedSet[allTombstones[t].normalizedId] = true;
     deletedIds.push(allTombstones[t].recordId);
   }
-  var productTombstones = tombstoneMetadata_(TOMBSTONE_TYPE_.PRODUCT).tombstones;
+  var productTombstones = tombstoneMetadataFrom_(
+    allTombstones,
+    TOMBSTONE_TYPE_.PRODUCT,
+    dataRevision_()
+  ).tombstones;
   var report = {
     products: [],
     version: CODE_VERSION_,
@@ -4378,11 +4578,7 @@ function findProductRow_(sheet, id) {
     "Product ID", "ID", "id", "product_id", "ProductID", "productId",
     "SKU", "sku", "product_sku", "Product SKU", "itemId", "Item ID",
   ];
-  for (var i = 0; i < names.length; i++) {
-    var row = findRowBy_(sheet, names[i], id);
-    if (row) return row;
-  }
-  return null;
+  return findRowByNames_(sheet, names, id);
 }
 
 function addProduct_(product) {
@@ -4431,6 +4627,7 @@ function addProductUnlocked_(product, skipTombstoneCheck) {
       .getRange(1, 1, 1, PRODUCT_HEADERS.length)
       .setValues([PRODUCT_HEADERS]);
     sheet.getRange(1, 1, 1, PRODUCT_HEADERS.length).setFontWeight("bold");
+    invalidateHeaderCache_();
     head = PRODUCT_HEADERS.slice();
   }
   var row = productRowValuesForHeaders_(checked.product, head);
@@ -4967,19 +5164,93 @@ function parseBackupProductJson_(value) {
   }
 }
 
-function backupRowToSnapshot_(head, values) {
-  var row = rowObject_(head, values);
+function backupRowObjectToSnapshot_(row, includeProduct) {
   var snapshot = {
     snapshotId: String(pick_(row, ["Snapshot ID", "snapshotId", "id"], "")).trim(),
     timestamp: String(pick_(row, ["Timestamp", "timestamp", "createdAt"], "")).trim(),
     action: String(pick_(row, ["Action", "action"], "")).trim(),
     productId: String(pick_(row, ["Product ID", "productId"], "")).trim(),
     productTitle: String(pick_(row, ["Product Title", "productTitle", "title"], "")).trim(),
-    product: parseBackupProductJson_(pick_(row, ["Product JSON", "productJson", "product"], "")),
     actor: String(pick_(row, ["Actor", "actor"], "")).trim(),
-    schemaVersion: String(pick_(row, ["Schema Version", "schemaVersion"], PRODUCT_BACKUP_SCHEMA_VERSION_)).trim(),
+    schemaVersion: String(
+      pick_(row, ["Schema Version", "schemaVersion"], PRODUCT_BACKUP_SCHEMA_VERSION_)
+    ).trim(),
   };
+  if (includeProduct !== false) {
+    snapshot.product = parseBackupProductJson_(
+      pick_(row, ["Product JSON", "productJson", "product"], "")
+    );
+  }
   return snapshot;
+}
+
+function backupRowToSnapshot_(head, values, includeProduct) {
+  return backupRowObjectToSnapshot_(rowObject_(head, values), includeProduct);
+}
+
+/* Reads only the requested 1-based columns from rows 2..N and returns row
+   objects keyed by header name. Groups adjacent columns into contiguous
+   getValues() calls while skipping giant columns such as Product JSON. */
+function readProjectedRows_(sheet, columns) {
+  var head = headers_(sheet);
+  var lastRow = sheet.getLastRow();
+  if (!head.length || lastRow < 2) return [];
+  var cols = [];
+  for (var c = 0; c < columns.length; c++) {
+    var col = Number(columns[c]);
+    if (isFinite(col) && col >= 1 && col <= head.length && cols.indexOf(col) === -1) {
+      cols.push(col);
+    }
+  }
+  if (!cols.length) return [];
+  cols.sort(function (a, b) { return a - b; });
+  var runs = [];
+  var current = null;
+  for (var i = 0; i < cols.length; i++) {
+    if (!current || cols[i] !== current.start + current.length) {
+      current = { start: cols[i], length: 1 };
+      runs.push(current);
+    } else {
+      current.length++;
+    }
+  }
+  var rowCount = lastRow - 1;
+  var blocks = [];
+  for (var r = 0; r < runs.length; r++) {
+    blocks.push(sheet.getRange(2, runs[r].start, rowCount, runs[r].length).getValues());
+  }
+  var result = [];
+  for (var rowIndex = 0; rowIndex < rowCount; rowIndex++) {
+    var rowObj = {};
+    for (var b = 0; b < runs.length; b++) {
+      var run = runs[b];
+      var values = blocks[b][rowIndex];
+      for (var j = 0; j < run.length; j++) {
+        rowObj[head[run.start - 1 + j]] = values[j];
+      }
+    }
+    result.push(rowObj);
+  }
+  return result;
+}
+
+function backupMetaColumns_(sheet, includeProduct) {
+  var groups = [
+    ["Snapshot ID", "snapshotId", "id"],
+    ["Timestamp", "timestamp", "createdAt"],
+    ["Action", "action"],
+    ["Product ID", "productId"],
+    ["Product Title", "productTitle", "title"],
+    ["Actor", "actor"],
+    ["Schema Version", "schemaVersion"],
+  ];
+  if (includeProduct) groups.push(["Product JSON", "productJson", "product"]);
+  var cols = [];
+  for (var g = 0; g < groups.length; g++) {
+    var col = columnByNames_(sheet, groups[g]);
+    if (col !== -1) cols.push(col);
+  }
+  return cols;
 }
 
 /* Append-only: a snapshot id that already exists is returned verbatim and
@@ -5045,11 +5316,12 @@ function recordProductBackup_(payload) {
       ensureBackupHeaders_(sheet);
       head = headers_(sheet);
     }
-    var existingRow = findRowBy_(sheet, "Snapshot ID", snapshotId);
+    var existingRow = findRowByNames_(sheet, ["Snapshot ID", "snapshotId", "id"], snapshotId);
     if (existingRow) {
       return backupRowToSnapshot_(
         head,
-        sheet.getRange(existingRow, 1, 1, head.length).getValues()[0]
+        sheet.getRange(existingRow, 1, 1, head.length).getValues()[0],
+        true
       );
     }
     var record = {};
@@ -5064,13 +5336,6 @@ function recordProductBackup_(payload) {
     appendByHeaders_(sheet, record);
     SpreadsheetApp.flush();
     bumpRevision_();
-    var lastRow = findRowBy_(sheet, "Snapshot ID", snapshotId);
-    if (lastRow) {
-      return backupRowToSnapshot_(
-        head,
-        sheet.getRange(lastRow, 1, 1, head.length).getValues()[0]
-      );
-    }
     return {
       snapshotId: snapshotId,
       timestamp: timestamp,
@@ -5087,20 +5352,29 @@ function recordProductBackup_(payload) {
 function listProductBackups_(payload) {
   payload = payload && typeof payload === "object" ? payload : {};
   var sheet = backupsSheet_();
-  if (!sheet || sheet.getLastRow() < 1) return [];
+  if (!sheet || sheet.getLastRow() < 2) return [];
   var head = headers_(sheet);
   if (!head.length) return [];
-  var lastRow = sheet.getLastRow();
   var filterId = String(pick_(payload, ["productId", "product_id", "id"], "")).trim();
+  var filterSnapshotId = String(pick_(payload, ["snapshotId", "snapshot_id"], "")).trim();
+  var includeProducts =
+    payload.includeProducts === true || payload.include_products === true;
+  var rawLimit = Number(pick_(payload, ["limit"], 0));
+  var limit = isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 0;
+  var rows = readProjectedRows_(sheet, backupMetaColumns_(sheet, includeProducts));
   var result = [];
-  if (lastRow >= 2) {
-    var data = sheet.getRange(2, 1, lastRow - 1, head.length).getValues();
-    for (var i = 0; i < data.length; i++) {
-      var snapshot = backupRowToSnapshot_(head, data[i]);
-      if (!snapshot.snapshotId) continue;
-      if (filterId && snapshot.productId !== filterId) continue;
-      result.push(snapshot);
+  for (var i = 0; i < rows.length; i++) {
+    var snapshot = backupRowObjectToSnapshot_(rows[i], includeProducts);
+    if (!snapshot.snapshotId) continue;
+    if (filterId && normalizeId_(snapshot.productId) !== normalizeId_(filterId)) continue;
+    if (
+      filterSnapshotId &&
+      normalizeId_(snapshot.snapshotId) !== normalizeId_(filterSnapshotId)
+    ) {
+      continue;
     }
+    result.push(snapshot);
+    if (limit && result.length >= limit) break;
   }
   return result;
 }
@@ -5136,21 +5410,17 @@ function deleteProductBackup_(payload) {
     var foundSnapshotProductId = "";
     var snapshotAction = "";
     var snapshotProductTitle = "";
-    var head = [];
     if (sheet && sheet.getLastRow() >= 2) {
-      head = headers_(sheet);
-      if (head.length) {
-        var values = sheet.getRange(2, 1, sheet.getLastRow() - 1, head.length).getValues();
-        for (var i = 0; i < values.length; i++) {
-          var rowObj = rowObject_(head, values[i]);
-          snapshotRows.push({
-            rowNumber: i + 2,
-            snapshotId: String(pick_(rowObj, ["Snapshot ID", "snapshotId", "id"], "")).trim(),
-            productId: String(pick_(rowObj, ["Product ID", "productId"], "")).trim(),
-            action: String(pick_(rowObj, ["Action", "action"], "")).trim(),
-            productTitle: String(pick_(rowObj, ["Product Title", "productTitle", "title"], "")).trim(),
-          });
-        }
+      var projectedRows = readProjectedRows_(sheet, backupMetaColumns_(sheet, false));
+      for (var i = 0; i < projectedRows.length; i++) {
+        var rowObj = projectedRows[i];
+        snapshotRows.push({
+          rowNumber: i + 2,
+          snapshotId: String(pick_(rowObj, ["Snapshot ID", "snapshotId", "id"], "")).trim(),
+          productId: String(pick_(rowObj, ["Product ID", "productId"], "")).trim(),
+          action: String(pick_(rowObj, ["Action", "action"], "")).trim(),
+          productTitle: String(pick_(rowObj, ["Product Title", "productTitle", "title"], "")).trim(),
+        });
       }
     }
     var exactSnapshot = null;
@@ -5178,11 +5448,7 @@ function deleteProductBackup_(payload) {
     }
     var removedSnapshots = 0;
     if (sheet && backupRowsToDelete.length) {
-      backupRowsToDelete.sort(function (a, b) { return b - a; });
-      for (var d = 0; d < backupRowsToDelete.length; d++) {
-        sheet.deleteRow(backupRowsToDelete[d]);
-        removedSnapshots++;
-      }
+      removedSnapshots = deleteRowsBatched_(sheet, backupRowsToDelete);
       SpreadsheetApp.flush();
     }
     var removedActiveRows = 0;
@@ -5202,10 +5468,7 @@ function deleteProductBackup_(payload) {
               activeRowsToDelete.push(r + 2);
             }
           }
-          for (var a = activeRowsToDelete.length - 1; a >= 0; a--) {
-            productsSheet.deleteRow(activeRowsToDelete[a]);
-            removedActiveRows++;
-          }
+          removedActiveRows = deleteRowsBatched_(productsSheet, activeRowsToDelete);
           if (removedActiveRows) SpreadsheetApp.flush();
         }
       }

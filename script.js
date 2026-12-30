@@ -54,10 +54,10 @@
     /* Same-origin Vercel serverless relay (api/gas.js). Used only when the
        direct cross-origin Apps Script request is blocked by the browser. */
     APPS_SCRIPT_PROXY_PATH: "/api/gas",
-    REQUEST_TIMEOUT_MS: 15000,
+    REQUEST_TIMEOUT_MS: 12000,
     /* Catalogue mutations run in the background; keep each relay attempt
        short so a slow Apps Script cold start never stalls UI feedback. */
-    GAS_SYNC_TIMEOUT_MS: 9000,
+    GAS_SYNC_TIMEOUT_MS: 12000,
     PAGE_SIZE: 4,
     CURRENCY_RATE: 26.08, // 1 AED = 26.08 INR
     CONTACT_EMAIL: "lureiaccessories@gmail.com",
@@ -840,7 +840,10 @@
 
     const attempt = async () => {
       const method = sendBody ? "POST" : "GET";
-      const primary = opts.proxyFirst ? "proxy" : "direct";
+      /* Same-origin relay first by default: it avoids cross-origin redirect
+         blocking and fails over quickly. Direct is only used when explicitly
+         requested (proxyFirst:false) or as a fallback for a missing relay. */
+      const primary = opts.proxyFirst === false ? "direct" : "proxy";
       const fallback = primary === "proxy" ? "direct" : "proxy";
       let firstError = null;
       try {
@@ -849,6 +852,11 @@
         firstError = error;
       }
       if (!isTransportFallbackError(firstError)) throw firstError;
+      /* Never stack a second full timeout after the relay already timed out;
+         surface the timeout so cached/local UI can stay useful. */
+      if (primary === "proxy" && firstError && firstError.code === "TIMEOUT") {
+        throw firstError;
+      }
 
       try {
         return await executeTransport(fallback, method);
@@ -903,7 +911,13 @@
     try {
       return await attempt();
     } catch (firstError) {
-      if (opts.noRetry || !isTransientGasError(firstError)) throw firstError;
+      if (
+        opts.noRetry ||
+        (firstError && firstError.code === "TIMEOUT") ||
+        !isTransientGasError(firstError)
+      ) {
+        throw firstError;
+      }
       await sleep(1000);
       return await attempt();
     }
@@ -4822,15 +4836,84 @@
     }
   };
 
+  var makeQueueId = function () {
+    return "q-" + Date.now() + "-" + String(Math.floor(100000 + Math.random() * 900000));
+  };
+
+  /* Normalizes and repairs persisted queue entries: older builds could drop
+     the queueId or leave attempts at 0 after an interrupted sync. Malformed
+     entries (no productId/snapshotId) are discarded instead of blocking every
+     later entry in the queue forever, and duplicate purge entries are folded
+     into the first one. */
   var readSyncQueue = function () {
+    var parsed;
     try {
-      var parsed = JSON.parse(localStorage.getItem(SYNC_QUEUE_STORAGE_KEY) || "[]");
-      return Array.isArray(parsed) ? parsed.filter(function (entry) {
-        return entry && typeof entry === "object" && !Array.isArray(entry);
-      }) : [];
+      parsed = JSON.parse(localStorage.getItem(SYNC_QUEUE_STORAGE_KEY) || "[]");
     } catch (error) {
       return [];
     }
+    if (!Array.isArray(parsed)) return [];
+    var normalized = [];
+    var seenPurge = {};
+    var changed = false;
+    parsed.forEach(function (raw) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        changed = true;
+        return;
+      }
+      var action = String(raw.action || "update").trim().toLowerCase() || "update";
+      var productId = String(raw.productId === null || raw.productId === undefined ? "" : raw.productId).trim();
+      var snapshotId = String(raw.snapshotId === null || raw.snapshotId === undefined ? "" : raw.snapshotId).trim();
+      var isPurge = action === "purge" || action === "delete-backup" || action === "deletebackup";
+      if (isPurge && !productId && !snapshotId) {
+        changed = true;
+        return;
+      }
+      if (!isPurge && !productId) {
+        changed = true;
+        return;
+      }
+      var queueId = String(raw.queueId || "").trim();
+      if (!queueId) {
+        queueId = makeQueueId();
+        changed = true;
+      }
+      if (queueId !== raw.queueId) changed = true;
+      if (productId !== raw.productId) changed = true;
+      if (snapshotId !== raw.snapshotId) changed = true;
+      if (action !== raw.action) changed = true;
+      if (isPurge) {
+        var purgeKey = (productId || "") + "|" + (snapshotId || "");
+        if (seenPurge[purgeKey]) {
+          changed = true;
+          return;
+        }
+        seenPurge[purgeKey] = true;
+      }
+      var attempts = Number(raw.attempts);
+      if (!isFinite(attempts) || attempts < 0) {
+        attempts = 0;
+        changed = true;
+      }
+      var entry = Object.assign({}, raw, {
+        queueId: queueId,
+        productId: productId,
+        action: action,
+        snapshotId: snapshotId,
+        createdAt: raw.createdAt || new Date().toISOString(),
+        attempts: attempts,
+        lastError: String(raw.lastError || ""),
+      });
+      if (entry.productTitle !== undefined) entry.productTitle = String(entry.productTitle || "");
+      if (entry.source !== undefined) entry.source = String(entry.source || "");
+      normalized.push(entry);
+    });
+    if (changed) {
+      try {
+        localStorage.setItem(SYNC_QUEUE_STORAGE_KEY, JSON.stringify(normalized));
+      } catch (error) {}
+    }
+    return normalized;
   };
 
   var readSyncStatus = function () {
@@ -5023,12 +5106,44 @@
 
   var queuePendingSync = function (productId, action, snapshotId, extra) {
     var queue = readSyncQueue();
+    var normalizedAction = String(action || "update").trim().toLowerCase() || "update";
+    var normalizedProductId = String(productId === null || productId === undefined ? "" : productId).trim();
+    var normalizedSnapshotId = String(snapshotId || "").trim();
+    var isPurge = normalizedAction === "purge" || normalizedAction === "delete-backup" || normalizedAction === "deletebackup";
+    if (isPurge) {
+      var existingPurge = null;
+      queue.some(function (existing) {
+        if (!existing) return false;
+        var existingAction = String(existing.action || "").trim().toLowerCase();
+        var existingIsPurge = existingAction === "purge" || existingAction === "delete-backup" || existingAction === "deletebackup";
+        if (!existingIsPurge) return false;
+        if (
+          String(existing.productId || "").trim() === normalizedProductId &&
+          String(existing.snapshotId || "").trim() === normalizedSnapshotId
+        ) {
+          existingPurge = existing;
+          return true;
+        }
+        return false;
+      });
+      if (existingPurge) {
+        var extraFields = extra && typeof extra === "object" && !Array.isArray(extra) ? extra : {};
+        if (extraFields.productTitle && !existingPurge.productTitle) {
+          existingPurge.productTitle = String(extraFields.productTitle);
+          writeSyncQueue(queue);
+        }
+        writeSyncStatus("pending", "Saved locally — syncing in background (" + queue.length + " pending).", {
+          pending: queue.length,
+        });
+        return existingPurge;
+      }
+    }
     var entry = Object.assign(
       {
-        queueId: "q-" + Date.now() + "-" + String(Math.floor(100000 + Math.random() * 900000)),
-        productId: String(productId === null || productId === undefined ? "" : productId).trim(),
-        action: String(action || "update"),
-        snapshotId: String(snapshotId || ""),
+        queueId: makeQueueId(),
+        productId: normalizedProductId,
+        action: normalizedAction,
+        snapshotId: normalizedSnapshotId,
         createdAt: new Date().toISOString(),
         attempts: 0,
         lastError: "",
@@ -5051,11 +5166,25 @@
     return queue;
   };
 
-  var markQueueEntryError = function (queueId, message) {
+  /* Counts an attempt BEFORE the server call starts, so a sync interrupted by
+     navigation/timeout still shows a real attempt count instead of staying
+     stuck at 0 forever. */
+  var bumpQueueEntryAttempt = function (queueId) {
     var queue = readSyncQueue().map(function (entry) {
       if (String(entry.queueId) !== String(queueId)) return entry;
       return Object.assign({}, entry, {
         attempts: (Number(entry.attempts) || 0) + 1,
+        lastAttemptAt: new Date().toISOString(),
+      });
+    });
+    writeSyncQueue(queue);
+    return queue;
+  };
+
+  var markQueueEntryError = function (queueId, message) {
+    var queue = readSyncQueue().map(function (entry) {
+      if (String(entry.queueId) !== String(queueId)) return entry;
+      return Object.assign({}, entry, {
         lastError: String(message || ""),
       });
     });
@@ -5196,13 +5325,19 @@
 
   var fallbackServerBackupIfNeeded = async function (backend, snapshotPayload, mutationResponse) {
     if (!snapshotPayload) return;
-    if (
-      mutationResponse &&
-      typeof mutationResponse === "object" &&
-      (Object.prototype.hasOwnProperty.call(mutationResponse, "backup") ||
-        Object.prototype.hasOwnProperty.call(mutationResponse, "backupError"))
-    ) {
-      return;
+    var hasBackupKey = false;
+    var hasBackupErrorKey = false;
+    if (mutationResponse && typeof mutationResponse === "object") {
+      hasBackupKey = Object.prototype.hasOwnProperty.call(mutationResponse, "backup");
+      hasBackupErrorKey = Object.prototype.hasOwnProperty.call(mutationResponse, "backupError");
+      var backup = mutationResponse.backup;
+      var backupError = String(mutationResponse.backupError || "").trim();
+      /* Server already stored the snapshot explicitly. */
+      if (backup && !backupError) return;
+      /* Non-empty backupError means the mutation committed but the snapshot
+         failed: retry recordProductBackup below. An explicit empty
+         backupError/backup key otherwise means the server handled it. */
+      if (!backupError && (hasBackupKey || hasBackupErrorKey)) return;
     }
     if (typeof backend.recordProductBackup !== "function") return;
     try {
@@ -5399,13 +5534,11 @@
   var armBackgroundRetry = function () {
     if (backgroundRetryTimer) return;
     if (!readSyncQueue().length) return;
-    if (!readAdminToken()) return;
     var delay = backgroundRetryDelayMs;
     backgroundRetryDelayMs = Math.min(30000, Math.round(backgroundRetryDelayMs * 1.6));
     backgroundRetryTimer = setTimeout(function () {
       backgroundRetryTimer = null;
       if (!readSyncQueue().length) return;
-      if (!readAdminToken()) return;
       schedulePendingSync();
     }, delay);
   };
@@ -5430,6 +5563,7 @@
         "Saved locally — admin sign-in required to sync changes to the live server.",
         { pending: queue.length }
       );
+      armBackgroundRetry();
       return { ok: true, synced: 0, pending: queue.length, needsAuth: true };
     }
     writeSyncStatus("syncing", "Syncing " + queue.length + " change(s) to the live server...", {
@@ -5443,6 +5577,7 @@
       if (!remaining.length) break;
       var entry = remaining[0];
       try {
+        bumpQueueEntryAttempt(entry.queueId);
         await syncEntryToServer(entry);
         clearQueueEntry(entry.queueId);
         synced++;
@@ -5511,6 +5646,7 @@
           "Saved locally — admin sign-in required to sync changes to the live server.",
           { pending: readSyncQueue().length }
         );
+        armBackgroundRetry();
         return Promise.resolve({ ok: true, synced: 0, pending: readSyncQueue().length, needsAuth: true });
       }
       var pendingPromise = reconcilePendingCatalogue();
@@ -5715,24 +5851,63 @@
     };
   };
 
+  var snapshotProductHasVisual = function (product) {
+    if (!product || typeof product !== "object") return false;
+    if (typeof product.image === "string" && product.image.trim()) return true;
+    return Array.isArray(product.images) && product.images.some(function (item) {
+      return typeof item === "string" && item.trim();
+    });
+  };
+
   var restoreFromBackup = async function (snapshotId) {
     var key = String(snapshotId === null || snapshotId === undefined ? "" : snapshotId).trim();
     if (!key) throw new Error("Restore needs a snapshot id.");
     var snapshot = findBackupSnapshot(key);
-    if (snapshot && snapshot.product) {
-      return await applyRestoreWithLiveVerification(snapshot.product, snapshot);
+    var localProduct =
+      snapshot && snapshot.product && typeof snapshot.product === "object" && !Array.isArray(snapshot.product)
+        ? snapshot.product
+        : null;
+    /* Only trust the local copy when it is the complete snapshot; slim/meta
+       copies (imagesOmitted/metadataOnly or missing photo) must come from the
+       authoritative server Product Backups row instead of restoring a
+       photo-less ghost product. */
+    if (
+      localProduct &&
+      !snapshot.metadataOnly &&
+      !snapshot.imagesOmitted &&
+      snapshotProductHasVisual(localProduct)
+    ) {
+      return await applyRestoreWithLiveVerification(localProduct, snapshot);
     }
-    /* Not in local vault: try the server backup vault and pull the verified
-       product back into the local catalogue. */
+    /* Prefer the server backup vault and pull the verified product back into
+       the local catalogue. If the server copy is unavailable but we still hold
+       a usable local product, fall back to restoring that copy locally. */
     var backend = requireLiveBackend();
     if (typeof backend.restoreProductBackup !== "function") {
+      if (localProduct) return await applyRestoreWithLiveVerification(localProduct, snapshot);
       throw new Error("Backup snapshot not found: " + key);
     }
-    var response = await backend.restoreProductBackup(key);
-    var restoredProduct = response && response.restored && response.restored.product
-      ? response.restored.product
-      : null;
+    var response = null;
+    try {
+      response = await backend.restoreProductBackup(key);
+    } catch (serverError) {
+      if (localProduct) {
+        try {
+          return await applyRestoreWithLiveVerification(localProduct, snapshot);
+        } catch (localError) {
+          throw serverError;
+        }
+      }
+      throw serverError;
+    }
+    var restoredProduct =
+      response && response.restored && response.restored.product
+        ? response.restored.product
+        : response && response.product
+          ? response.product
+          : null;
     if (!restoredProduct) {
+      if (localProduct) return await applyRestoreWithLiveVerification(localProduct, snapshot);
       throw new Error("Live server restore returned no product for snapshot " + key + ".");
     }
     var before = findProductForSync(restoredProduct.id);
@@ -5849,16 +6024,31 @@
      immediately to the local store/vault/recycle bin, then queues a background
      server purge that removes Product Backups rows, active Products rows and
      product tombstones so no ghost copy can survive anywhere. */
-  var deleteBackupSnapshot = async function (snapshotId) {
+  var deleteBackupSnapshot = async function (snapshotId, snapshotMeta) {
     var key = String(snapshotId === null || snapshotId === undefined ? "" : snapshotId).trim();
     if (!key) throw new Error("Permanent delete needs a snapshot id.");
+    var compactMeta = snapshotMeta && typeof snapshotMeta === "object" && !Array.isArray(snapshotMeta)
+      ? snapshotMeta
+      : {};
+    var metaProduct =
+      compactMeta.product && typeof compactMeta.product === "object" && !Array.isArray(compactMeta.product)
+        ? compactMeta.product
+        : null;
     var snapshot = findBackupSnapshot(key);
-    var product = snapshot && snapshot.product ? snapshot.product : null;
+    var product = snapshot && snapshot.product ? snapshot.product : metaProduct;
     var productId = String(
-      (snapshot && snapshot.productId) || (product && product.id) || ""
+      (snapshot && snapshot.productId) ||
+        compactMeta.productId ||
+        (metaProduct && metaProduct.id) ||
+        (product && product.id) ||
+        ""
     ).trim();
     var productTitle = String(
-      (snapshot && snapshot.productTitle) || (product && product.title) || ""
+      (snapshot && snapshot.productTitle) ||
+        compactMeta.productTitle ||
+        (metaProduct && metaProduct.title) ||
+        (product && product.title) ||
+        ""
     ).trim();
     var purge = purgeLocalProductEverywhere(productId, key, productTitle, "storage-vault");
     productId = purge.productId || productId;
@@ -6297,8 +6487,8 @@
     restoreFromBackup: function (snapshotId) {
       return restoreFromBackup(snapshotId);
     },
-    deleteBackupSnapshot: function (snapshotId) {
-      return deleteBackupSnapshot(snapshotId);
+    deleteBackupSnapshot: function (snapshotId, snapshotMeta) {
+      return deleteBackupSnapshot(snapshotId, snapshotMeta);
     },
     syncStatus: function () {
       return readSyncStatus();
@@ -6465,7 +6655,7 @@
     verifiedBase: readVerifiedBase,
     backupVault: listBackupSnapshots,
     restoreFromBackup: function (snapshotId) { return store.restoreFromBackup(snapshotId); },
-    deleteBackupSnapshot: function (snapshotId) { return store.deleteBackupSnapshot(snapshotId); },
+    deleteBackupSnapshot: function (snapshotId, snapshotMeta) { return store.deleteBackupSnapshot(snapshotId, snapshotMeta); },
     serverBackups: function () { return store.serverBackups(); },
     syncStatus: function () { return store.syncStatus(); },
     pendingSync: function () { return store.pendingSync(); },
@@ -6526,7 +6716,7 @@
     retry: function () { return reconcilePendingCatalogue(); },
     backups: function () { return listBackupSnapshots(); },
     restoreFromBackup: function (snapshotId) { return restoreFromBackup(snapshotId); },
-    deleteBackupSnapshot: function (snapshotId) { return deleteBackupSnapshot(snapshotId); },
+    deleteBackupSnapshot: function (snapshotId, snapshotMeta) { return deleteBackupSnapshot(snapshotId, snapshotMeta); },
     serverBackups: function () {
       return store.serverBackups();
     },
@@ -7263,14 +7453,28 @@
     reconcileRecycleBin().catch(function () {});
   } catch (binReconcileError) {}
 
-  /* Boot reconciliation: if this tab holds an admin token and the queue still
-     has work from a previous edit/delete/restore/purge, drain it in the
-     background without blocking first paint. */
+  /* Boot reconciliation: drain any queued purge/delete/restore/edit work in
+     the background without blocking first paint. Even without an admin token
+     the queue is checked so it can be repaired/armed and drained immediately
+     after sign-in, focus, reconnect or tab wake. */
+  var drainPendingOnWake = function () {
+    try {
+      if (!readSyncQueue().length) return;
+      schedulePendingSync();
+    } catch (error) {}
+  };
   try {
-    if (readSyncQueue().length && readAdminToken()) {
+    if (readSyncQueue().length) {
       schedulePendingSync();
     }
   } catch (syncBootError) {}
+  try {
+    window.addEventListener("online", drainPendingOnWake);
+    window.addEventListener("focus", drainPendingOnWake);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "visible") drainPendingOnWake();
+    });
+  } catch (listenerError) {}
 })();
 
 /* =====================================================================
@@ -13210,17 +13414,22 @@ Thank you!`;
   /* Persistent, dismiss-free failure banner: a live catalogue load failure is
      never allowed to fail silently behind a cached shelf. Retry re-runs the
      exact live fetch + merge path. */
-  const showCatalogueLoadBanner = (message, onRetry) => {
+  const showCatalogueLoadBanner = (message, onRetry, options) => {
     dismissCatalogueLoadBanner();
+    const soft = !!(options && options.soft);
     const banner = document.createElement("div");
     banner.id = CATALOGUE_LOAD_BANNER_ID;
-    banner.setAttribute("role", "alert");
-    banner.setAttribute("aria-live", "assertive");
-    banner.style.cssText =
-      "position:fixed;top:0;left:0;right:0;z-index:2147483000;" +
-      "display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;" +
-      "padding:12px 18px;background:#7f1d1d;color:#fff;font:600 13px/1.4 system-ui,sans-serif;" +
-      "text-align:center;box-shadow:0 4px 18px rgba(0,0,0,.28);";
+    banner.setAttribute("role", soft ? "status" : "alert");
+    banner.setAttribute("aria-live", soft ? "polite" : "assertive");
+    banner.style.cssText = soft
+      ? "position:fixed;top:0;left:0;right:0;z-index:2147483000;" +
+        "display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;" +
+        "padding:10px 18px;background:#FFF4D6;color:#5C4308;font:600 13px/1.4 system-ui,sans-serif;" +
+        "text-align:center;box-shadow:0 4px 18px rgba(0,0,0,.16);"
+      : "position:fixed;top:0;left:0;right:0;z-index:2147483000;" +
+        "display:flex;align-items:center;justify-content:center;gap:14px;flex-wrap:wrap;" +
+        "padding:12px 18px;background:#7f1d1d;color:#fff;font:600 13px/1.4 system-ui,sans-serif;" +
+        "text-align:center;box-shadow:0 4px 18px rgba(0,0,0,.28);";
     const text = document.createElement("span");
     text.textContent = message;
     banner.appendChild(text);
@@ -13229,8 +13438,9 @@ Thank you!`;
       button.type = "button";
       button.textContent = "RETRY";
       button.style.cssText =
-        "border:1px solid rgba(255,255,255,.7);background:transparent;color:#fff;" +
-        "font:700 12px/1 system-ui,sans-serif;letter-spacing:.08em;padding:8px 14px;" +
+        "border:1px solid " + (soft ? "rgba(92,67,8,.55)" : "rgba(255,255,255,.7)") +
+        ";background:transparent;color:" + (soft ? "#5C4308" : "#fff") +
+        ";font:700 12px/1 system-ui,sans-serif;letter-spacing:.08em;padding:8px 14px;" +
         "border-radius:999px;cursor:pointer;";
       button.addEventListener("click", () => {
         if (button.disabled) return;
@@ -13401,6 +13611,22 @@ Thank you!`;
     }
 
     let liveLoadInFlight = null;
+    let liveLoadRetryTimer = null;
+    let liveLoadRetryDelayMs = 5000;
+    const clearLiveLoadRetryTimer = () => {
+      if (liveLoadRetryTimer) clearTimeout(liveLoadRetryTimer);
+      liveLoadRetryTimer = null;
+      liveLoadRetryDelayMs = 5000;
+    };
+    const armLiveLoadRetry = () => {
+      if (liveLoadRetryTimer) return;
+      const delay = liveLoadRetryDelayMs;
+      liveLoadRetryDelayMs = Math.min(60000, Math.round(liveLoadRetryDelayMs * 1.7));
+      liveLoadRetryTimer = setTimeout(() => {
+        liveLoadRetryTimer = null;
+        loadLiveCatalogue();
+      }, delay);
+    };
     const loadLiveCatalogue = () => {
       if (liveLoadInFlight) return liveLoadInFlight;
       liveLoadInFlight = (async () => {
@@ -13420,6 +13646,7 @@ Thank you!`;
               ? catalogueStore.mutationGeneration()
               : 0;
           if (currentGeneration !== fetchGeneration) {
+            clearLiveLoadRetryTimer();
             dismissCatalogueLoadBanner();
             window.LureiDebug.log(
               "Discarding stale live catalogue response (local catalogue changed during fetch)."
@@ -13445,6 +13672,7 @@ Thank you!`;
             }
             /* Verified empty Products sheet: keep the last verified local
                catalogue, clear any stale failure banner, no error toast. */
+            clearLiveLoadRetryTimer();
             dismissCatalogueLoadBanner();
             window.LureiDebug.log(
               "LUREÍ Products sheet is empty; keeping verified local catalogue."
@@ -13483,6 +13711,7 @@ Thank you!`;
           } else if (isStorefront) {
             applyCatalogue(currentDefaults);
           }
+          clearLiveLoadRetryTimer();
           dismissCatalogueLoadBanner();
           window.LureiDebug.log("LUREÍ products loaded from Google Sheets.");
           try {
@@ -13495,10 +13724,32 @@ Thank you!`;
           return { ok: true, count: live.length, explicitEmpty: false, meta: meta };
         } catch (error) {
           const detail = (error && error.message) || String(error || "Unknown error");
+          const hasLocalCatalogue =
+            (Array.isArray(currentDefaults) && currentDefaults.length > 0) ||
+            !!(catalogueStore && typeof catalogueStore.resolve === "function" &&
+              (() => { try { return catalogueStore.resolve(currentDefaults).length > 0; } catch (e) { return false; } })());
+          if (hasLocalCatalogue) {
+            /* Cached/local catalogue is already painted: keep the shelf usable
+               and refresh quietly in the background instead of a red alarm. */
+            const softMessage =
+              "Showing saved catalogue — refreshing live data in the background.";
+            showCatalogueLoadBanner(softMessage, () => loadLiveCatalogue(), { soft: true });
+            armLiveLoadRetry();
+            window.LureiDebug.log("LUREÍ live catalogue refresh deferred:", detail);
+            try {
+              window.dispatchEvent(
+                new CustomEvent("lurei-catalogue-load-failed", {
+                  detail: { error: detail, soft: true },
+                })
+              );
+            } catch (dispatchError) {}
+            return { ok: false, error: detail, soft: true };
+          }
           const message =
             "Live catalogue could not be loaded from Google Sheets: " + detail +
             " Showing the last verified local catalogue only.";
           showCatalogueLoadBanner(message, () => loadLiveCatalogue());
+          armLiveLoadRetry();
           if (typeof showLureiToast === "function") {
             showLureiToast(message, "error");
           }
@@ -13506,7 +13757,7 @@ Thank you!`;
           try {
             window.dispatchEvent(
               new CustomEvent("lurei-catalogue-load-failed", {
-                detail: { error: detail },
+                detail: { error: detail, soft: false },
               })
             );
           } catch (dispatchError) {}

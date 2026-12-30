@@ -31,7 +31,7 @@ const SITE_URL = process.env.LUREI_SITE_URL || "https://lureiaccessories.vercel.
 const RELAY_URL =
   process.env.LUREI_RELAY_URL || new URL("/api/gas", SITE_URL).toString();
 const EXPECTED_VERSION =
-  process.env.LUREI_EXPECTED_VERSION || "lurei-backend-2026-12-30-v9";
+  process.env.LUREI_EXPECTED_VERSION || "lurei-backend-2026-12-30-v10";
 const TIMEOUT_MS =
   Number(process.env.LUREI_VERIFY_TIMEOUT_MS) > 0
     ? Number(process.env.LUREI_VERIFY_TIMEOUT_MS)

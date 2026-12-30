@@ -377,6 +377,38 @@
 
     .dashboard-error__dismiss:hover { background: #F4DDD5; }
 
+    .dashboard-notice {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.7rem 1rem;
+      font-size: 0.76rem;
+      font-weight: 600;
+      line-height: 1.5;
+      color: #5C4308;
+      background: #FFF4D6;
+      border: 1px solid #E6CF93;
+      border-radius: 14px;
+    }
+
+    .dashboard-notice__dismiss {
+      flex: none;
+      padding: 0.35rem 0.7rem;
+      font-family: var(--sans);
+      font-size: 0.6rem;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #5C4308;
+      background: transparent;
+      border: 1px solid #D6B96A;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+
+    .dashboard-notice__dismiss:hover { background: #F7E7B8; }
+
     /* ---------------- Panels ---------------- */
     .panel {
       background: var(--card);
@@ -1588,6 +1620,11 @@
           <button class="dashboard-error__dismiss" type="button" id="dashboard-error-dismiss" aria-label="Dismiss error message">Dismiss</button>
         </div>
 
+        <div class="dashboard-notice hidden" id="dashboard-notice" role="status" aria-live="polite">
+          <span id="dashboard-notice-text"></span>
+          <button class="dashboard-notice__dismiss" type="button" id="dashboard-notice-dismiss" aria-label="Dismiss status notice">Dismiss</button>
+        </div>
+
         <!-- ---------- Overview ---------- -->
         <section class="hidden" data-panel="overview">
           <div class="stats-grid" id="stats-grid">
@@ -2628,13 +2665,28 @@
         }
       };
 
-      /* Orders most recently loaded from Google Sheets. renderAll() reads this
-         synchronously; loadOrders() refreshes it in the background. */
-      let backendOrders = null;
+      /* Orders most recently loaded from Google Sheets. Seeded from the
+         local-first cache so the board renders instantly on reload, then
+         loadOrders() refreshes it in the background. */
+      let backendOrders = backendReady ? readLocalOrders() : null;
       let lastLoadFailed = false;
       let ordersLoading = false;
-      let hasLoadedOrders = !backendReady;
+      let hasLoadedOrders = !backendReady || (Array.isArray(backendOrders) && backendOrders.length > 0);
       let ordersReloadQueued = false;
+      let ordersSoftRetryTimer = null;
+      const armOrdersSoftRetry = () => {
+        if (ordersSoftRetryTimer) return;
+        ordersSoftRetryTimer = window.setTimeout(() => {
+          ordersSoftRetryTimer = null;
+          if (backendReady) loadOrders({ silent: true });
+        }, 10000);
+      };
+      const clearOrdersSoftRetry = () => {
+        if (ordersSoftRetryTimer) {
+          window.clearTimeout(ordersSoftRetryTimer);
+          ordersSoftRetryTimer = null;
+        }
+      };
 
       /* In backend mode the Sheet list is authoritative (oldest-first, row
          order preserved). Local orders still waiting on their insertOrder
@@ -3079,10 +3131,13 @@
                take the newest slice from the end. Never reverse here: the
                optimistic rollback helper (restoreAt) relies on oldest-first. */
             backendOrders = mergeLocalPendingOrders(list);
+            persistOrdersLocally(backendOrders);
             lastLoadFailed = false;
             hasLoadedOrders = true;
+            clearOrdersSoftRetry();
             renderAll();
             clearDashboardError("orders");
+            clearDashboardNotice("orders");
             if (!silent) hideToast();
             return true;
           })
@@ -3099,15 +3154,27 @@
               return false;
             }
             /* Keep last-known server rows plus any local pending uploads so
-               the board never goes blank during a transient failure, and keep
-               the banner visible (silent polls skip the toast, not the error). */
+               the board never goes blank during a transient failure. When
+               cached rows exist, show a calm soft notice and retry in the
+               background instead of a red timeout error banner. */
             backendOrders = mergeLocalPendingOrders(backendOrders || []);
+            const hasCachedRows = Array.isArray(backendOrders) && backendOrders.length > 0;
             const message =
               "Could not load orders: " +
               describeSyncError(error, "order database unreachable") +
-              (backendOrders && backendOrders.length ? " Showing the last known list." : "");
-            showDashboardError(message, "orders");
-            if (!silent) showToast(message);
+              (hasCachedRows ? " Showing the last known list." : "");
+            if (hasCachedRows) {
+              showDashboardNotice(
+                "Showing saved orders — refreshing live data in the background.",
+                "orders"
+              );
+              clearDashboardError("orders");
+              armOrdersSoftRetry();
+              if (!silent) hideToast();
+            } else {
+              showDashboardError(message, "orders");
+              if (!silent) showToast(message);
+            }
             renderAll();
             return false;
           })
@@ -3498,6 +3565,45 @@
 
       if (dashboardErrorDismiss) {
         dashboardErrorDismiss.addEventListener("click", () => clearDashboardError());
+      }
+
+      /* Soft status notice (amber): used when cached/local data is already on
+         screen and the dashboard is quietly refreshing from the live server.
+         Never styled or announced like a hard failure. */
+      const dashboardNoticeEl = $("#dashboard-notice");
+      const dashboardNoticeText = $("#dashboard-notice-text");
+      const dashboardNoticeDismiss = $("#dashboard-notice-dismiss");
+      const dashboardNoticeSources = new Map();
+      const renderDashboardNotice = () => {
+        if (!dashboardNoticeEl || !dashboardNoticeText) return;
+        if (!dashboardNoticeSources.size) {
+          dashboardNoticeEl.classList.add("hidden");
+          dashboardNoticeText.textContent = "";
+          return;
+        }
+        dashboardNoticeText.textContent = Array.from(dashboardNoticeSources.values()).join("  ·  ");
+        dashboardNoticeEl.classList.remove("hidden");
+      };
+      const showDashboardNotice = (message, source) => {
+        if (!dashboardNoticeEl || !dashboardNoticeText) return;
+        const key = String(source || "general");
+        dashboardNoticeSources.set(
+          key,
+          String(message || "Showing saved data — refreshing in the background.")
+        );
+        renderDashboardNotice();
+      };
+      const clearDashboardNotice = (source) => {
+        if (!dashboardNoticeEl || !dashboardNoticeText) return;
+        if (source === undefined || source === null || source === "") {
+          dashboardNoticeSources.clear();
+        } else {
+          dashboardNoticeSources.delete(String(source));
+        }
+        renderDashboardNotice();
+      };
+      if (dashboardNoticeDismiss) {
+        dashboardNoticeDismiss.addEventListener("click", () => clearDashboardNotice());
       }
 
       let redirectingToLogin = false;
@@ -6500,6 +6606,20 @@
 
       let archivedInFlight = false;
       let archivedReloadQueued = false;
+      let archivedSoftRetryTimer = null;
+      const armArchivedSoftRetry = () => {
+        if (archivedSoftRetryTimer) return;
+        archivedSoftRetryTimer = window.setTimeout(() => {
+          archivedSoftRetryTimer = null;
+          loadArchivedOrders({ silent: true });
+        }, 12000);
+      };
+      const clearArchivedSoftRetry = () => {
+        if (archivedSoftRetryTimer) {
+          window.clearTimeout(archivedSoftRetryTimer);
+          archivedSoftRetryTimer = null;
+        }
+      };
       const loadArchivedOrders = (options) => {
         const silent = Boolean(options && options.silent);
         archivedOrders = readStoredArchive();
@@ -6604,8 +6724,10 @@
             );
             sortArchivedOrders();
             writeStoredArchive();
+            clearArchivedSoftRetry();
             renderAll();
             clearDashboardError("report");
+            clearDashboardNotice("report");
             if (archivedOrders.some((entry) => entry._pendingPush === true)) {
               clearDashboardError("report-pending");
               retryPendingArchivedPushes();
@@ -6627,12 +6749,23 @@
               handleAuthFailureRedirect("Admin session expired. Please sign in again.");
               return false;
             }
+            const hasCachedLog = Array.isArray(archivedOrders) && archivedOrders.length > 0;
             const message =
               "Could not load the Monthly Report log: " +
               describeSyncError(error, "please retry.") +
-              (archivedOrders.length ? " Showing the locally saved log." : "");
-            showDashboardError(message, "report");
-            if (!silent) showToast(message);
+              (hasCachedLog ? " Showing the locally saved log." : "");
+            if (hasCachedLog) {
+              showDashboardNotice(
+                "Showing saved Monthly Report log — refreshing live data in the background.",
+                "report"
+              );
+              clearDashboardError("report");
+              armArchivedSoftRetry();
+              if (!silent) hideToast();
+            } else {
+              showDashboardError(message, "report");
+              if (!silent) showToast(message);
+            }
             renderAll();
             return false;
           })
@@ -7268,7 +7401,11 @@ const exportCSV = () => {
         const trigger = event.target.closest("[data-section]");
         if (!trigger) return;
         showSection(trigger.dataset.section);
-        if (trigger.dataset.section === "storagevault") renderStorageVault();
+        if (trigger.dataset.section === "storagevault") {
+          renderStorageVault();
+          refreshServerBackups({ notify: true });
+          drainPendingCatalogueQueue();
+        }
       });
 
       /* ---------------- Storage Vault (dual storage + recycle bin) ----------------
@@ -7296,6 +7433,49 @@ const exportCSV = () => {
         );
       };
 
+      /* Server Product Backups metadata cache. The immutable server vault is
+         the authoritative snapshot list (the local vault can be empty after a
+         browser wipe); metadata is slim by default so refresh stays fast. */
+      let serverBackupsCache = [];
+      let serverBackupsInFlight = null;
+      const refreshServerBackups = (options) => {
+        const opts = options || {};
+        if (!backendReady) return Promise.resolve([]);
+        const api = window.LureiCatalogue || window.LureiSync || null;
+        if (!api || typeof api.serverBackups !== "function") return Promise.resolve([]);
+        if (serverBackupsInFlight) return serverBackupsInFlight;
+        serverBackupsInFlight = Promise.resolve()
+          .then(() => api.serverBackups())
+          .then((snapshots) => {
+            serverBackupsCache = Array.isArray(snapshots) ? snapshots : [];
+            clearDashboardNotice("vault-server");
+            const panel = $('[data-panel="storagevault"]');
+            if (panel && !panel.classList.contains("hidden")) renderStorageVault();
+            return serverBackupsCache;
+          })
+          .catch((error) => {
+            if (isAuthFailure(error)) {
+              handleAuthFailureRedirect("Admin session expired. Please sign in again.");
+              return [];
+            }
+            console.warn(
+              "[Storage Vault] could not refresh server snapshots:",
+              error && error.message
+            );
+            if (opts.notify) {
+              showDashboardNotice(
+                "Showing saved snapshots — live backup vault refresh is queued in the background.",
+                "vault-server"
+              );
+            }
+            return serverBackupsCache;
+          })
+          .finally(() => {
+            serverBackupsInFlight = null;
+          });
+        return serverBackupsInFlight;
+      };
+
       const renderStorageVault = () => {
         const catalogueApi = window.LureiCatalogue || null;
         const storeApi = catalogueApi && catalogueApi.store ? catalogueApi.store : null;
@@ -7314,12 +7494,69 @@ const exportCSV = () => {
         const adminNew = safe(() => catalogueApi.adminNewProducts());
         const bin = safe(() => catalogueApi.recycleBin());
         const live = safe(() => storeApi.read());
-        const backups = safe(() => catalogueApi.backupVault ? catalogueApi.backupVault() : []);
+        const localBackups = safe(() => catalogueApi.backupVault ? catalogueApi.backupVault() : []);
         const pendingQueue = safe(() => catalogueApi.pendingSync ? catalogueApi.pendingSync() : []);
         const syncStatus = safe(
           () => catalogueApi.syncStatus ? catalogueApi.syncStatus() : null,
           { state: "idle", message: "", pending: pendingQueue.length }
         );
+
+        /* Merge local + server snapshots, hiding any snapshot/product that has
+           a pending purge so a permanently deleted piece never flickers back
+           as a ghost while the purge request is still in flight. */
+        const pendingPurgeProductIds = new Set();
+        const pendingPurgeSnapshotIds = new Set();
+        pendingQueue.forEach((entry) => {
+          const action = String((entry && entry.action) || "").trim().toLowerCase();
+          if (action !== "purge" && action !== "delete-backup" && action !== "deletebackup") return;
+          const pid = String((entry && entry.productId) || "").trim();
+          const sid = String((entry && entry.snapshotId) || "").trim();
+          if (pid) pendingPurgeProductIds.add(pid);
+          if (sid) pendingPurgeSnapshotIds.add(sid);
+        });
+        const mergedBackups = new Map();
+        localBackups.forEach((snapshot) => {
+          if (!snapshot || typeof snapshot !== "object") return;
+          const id = String(snapshot.snapshotId || "").trim();
+          if (!id || pendingPurgeSnapshotIds.has(id)) return;
+          const pid = String(
+            snapshot.productId || (snapshot.product && snapshot.product.id) || ""
+          ).trim();
+          if (pid && pendingPurgeProductIds.has(pid)) return;
+          mergedBackups.set(id, Object.assign({}, snapshot, { _source: "local" }));
+        });
+        (Array.isArray(serverBackupsCache) ? serverBackupsCache : []).forEach((snapshot) => {
+          if (!snapshot || typeof snapshot !== "object") return;
+          const id = String(snapshot.snapshotId || "").trim();
+          if (!id || pendingPurgeSnapshotIds.has(id)) return;
+          const pid = String(
+            snapshot.productId || (snapshot.product && snapshot.product.id) || ""
+          ).trim();
+          if (pid && pendingPurgeProductIds.has(pid)) return;
+          const existing = mergedBackups.get(id);
+          if (existing) {
+            mergedBackups.set(
+              id,
+              Object.assign({}, snapshot, existing, {
+                productId: existing.productId || snapshot.productId || pid,
+                productTitle:
+                  existing.productTitle ||
+                  snapshot.productTitle ||
+                  (existing.product && existing.product.title) ||
+                  "",
+                _source: "local+server",
+              })
+            );
+          } else {
+            mergedBackups.set(id, Object.assign({}, snapshot, { _source: "server" }));
+          }
+        });
+        const backups = Array.from(mergedBackups.values()).sort((a, b) => {
+          const at = Date.parse(a.timestamp || "") || 0;
+          const bt = Date.parse(b.timestamp || "") || 0;
+          return bt - at;
+        });
+        const serverBackupCount = backups.filter((item) => item._source !== "local").length;
 
         const setCount = (id, value) => {
           const el = $(id);
@@ -7356,8 +7593,12 @@ const exportCSV = () => {
           const backupHint = $("#vault-backup-hint");
           if (backupHint) {
             backupHint.textContent = backups.length
-              ? `${backups.length} immutable snapshot(s) in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes the product's snapshots and every active/deleted server copy.`
-              : "Append-only snapshots in lurei_backup_vault — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes the product's snapshots and every active/deleted server copy.";
+              ? `${backups.length} immutable snapshot(s) in the vault` +
+                (serverBackupCount
+                  ? ` (${serverBackupCount} from the live server Product Backups tab)`
+                  : "") +
+                " — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes the product's snapshots and every active/deleted server copy."
+              : "Append-only snapshots in the vault and live server Product Backups tab — never auto-deleted by sync, reset or cleanup. Only an explicit Permanent Delete removes the product's snapshots and every active/deleted server copy.";
           }
 
           backups.forEach((snapshot) => {
@@ -7411,6 +7652,7 @@ const exportCSV = () => {
                 .finally(() => {
                   if (restoreBtn.isConnected) restoreBtn.disabled = false;
                   renderStorageVault();
+                  refreshServerBackups();
                 });
             });
 
@@ -7432,13 +7674,25 @@ const exportCSV = () => {
               )) return;
               deleteBtn.disabled = true;
               Promise.resolve()
-                .then(() => catalogueApi.deleteBackupSnapshot(snapshot.snapshotId))
+                .then(() =>
+                  catalogueApi.deleteBackupSnapshot(snapshot.snapshotId, {
+                    productId:
+                      snapshot.productId || (snapshot.product && snapshot.product.id) || "",
+                    productTitle:
+                      snapshot.productTitle ||
+                      (snapshot.product && snapshot.product.title) ||
+                      title,
+                  })
+                )
                 .then((result) => {
                   if (!result || result.ok !== true) {
                     throw new Error(
                       (result && result.error) || "Permanent delete could not be completed."
                     );
                   }
+                  serverBackupsCache = serverBackupsCache.filter(
+                    (item) => String(item && item.snapshotId) !== String(snapshot.snapshotId)
+                  );
                   clearDashboardError("vault");
                   showToast(`"${title}" permanently deleted locally — server purge queued.`);
                 })
@@ -7450,6 +7704,7 @@ const exportCSV = () => {
                 .finally(() => {
                   if (deleteBtn.isConnected) deleteBtn.disabled = false;
                   renderStorageVault();
+                  refreshServerBackups();
                 });
             });
 
@@ -7986,6 +8241,31 @@ const exportCSV = () => {
         if (panel && !panel.classList.contains("hidden")) renderStorageVault();
       };
 
+      /* Drain any queued purge/delete/restore/edit entries from the shared
+         catalogue sync queue whenever the dashboard boots, wakes, reconnects
+         or the Storage Vault is opened. */
+      const drainPendingCatalogueQueue = () => {
+        const api = window.LureiCatalogue || window.LureiSync || null;
+        if (!api) return;
+        let queue = [];
+        try {
+          queue = typeof api.pendingSync === "function" ? api.pendingSync() : [];
+        } catch {
+          queue = [];
+        }
+        if (!Array.isArray(queue) || !queue.length) return;
+        const sync =
+          typeof api.syncNow === "function"
+            ? api.syncNow
+            : typeof api.retry === "function"
+              ? api.retry
+              : null;
+        if (!sync) return;
+        try {
+          Promise.resolve(sync()).catch(() => {});
+        } catch {}
+      };
+
       /* Live sync status from the shared catalogue store: surface failures
          persistently (silent polls never hide them) and keep the Storage Vault
          panel current when it is open. */
@@ -7997,8 +8277,11 @@ const exportCSV = () => {
            shows the pending queue + retry state. */
         if (status && status.state === "synced") {
           clearDashboardError("vault");
+          clearDashboardNotice("vault-server");
         }
         refreshStorageVaultIfVisible();
+        const panel = $('[data-panel="storagevault"]');
+        if (panel && !panel.classList.contains("hidden")) refreshServerBackups();
       });
 
       /* The storefront dispatches this when a local order is written or its
@@ -8045,6 +8328,9 @@ const exportCSV = () => {
         if (document.visibilityState !== "visible") return;
         loadOrders({ silent: true });
         loadArchivedOrders({ silent: true });
+        drainPendingCatalogueQueue();
+        if (window.navigator && window.navigator.onLine === false) return;
+        refreshServerBackups();
       };
 
       window.addEventListener("focus", () => {
@@ -8059,6 +8345,10 @@ const exportCSV = () => {
         }
       });
 
+      window.addEventListener("online", () => {
+        resyncFromBackground();
+      });
+
       /* Automatic background polling: every 30s while the tab is visible,
          silently re-fetch Sheet data so Checkout -> append -> auto-sync ->
          multi-view render needs no refresh. Skipped when hidden (the
@@ -8070,6 +8360,9 @@ const exportCSV = () => {
         if (syncInFlight) return;
         loadOrders({ silent: true });
         loadArchivedOrders({ silent: true });
+        drainPendingCatalogueQueue();
+        const panel = $('[data-panel="storagevault"]');
+        if (panel && !panel.classList.contains("hidden")) refreshServerBackups();
       }, AUTO_SYNC_MS);
 
 /* ---------------- Boot ----------------
@@ -8083,6 +8376,8 @@ const exportCSV = () => {
       updateCurrencyUI();
       showSection("overview");
       verifyBackendSession();
+      drainPendingCatalogueQueue();
+      refreshServerBackups();
       loadArchivedOrders().catch((error) => {
         console.warn("[Monthly Report] initial load failed:", error && error.message);
         showDashboardError(
